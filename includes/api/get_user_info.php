@@ -2,13 +2,13 @@
 if (session_status() == PHP_SESSION_NONE) {
     session_start();
 }
-include("conn.php");
+require_once __DIR__ . '/../conn.php'; 
 
 // Cloudinary helpers (uploadToCloudinary, extractPublicIdFromUrl, Configuration)
 require_once __DIR__ . '/../cloudinary.php';
 
-// Validate user ID
-$userId = isset($_GET['id']) && is_numeric($_GET['id']) ? (int)$_GET['id'] : null;
+// Validate user ID (MongoDB uses string ObjectIds, but we check if it's a valid string)
+$userId = isset($_GET['id']) ? $_GET['id'] : null;
 if (!$userId) {
     echo json_encode(["error" => "Invalid user ID"]);
     exit;
@@ -19,57 +19,63 @@ function resolveImageUrl($value, $folder = 'faces', $default = 'faces/default.pn
     if (empty($value)) {
         return $default;
     }
-    // Already a full URL (Cloudinary or otherwise)
     if (preg_match('#^https?://#i', $value)) {
         return $value;
     }
-    // Legacy: local filename inside the given folder
     return $folder . '/' . $value;
 }
 
 try {
-    // Fetch user details
-    $userStmt = $conn->prepare("SELECT name AS full_name, username, email, profile_photo FROM users WHERE id = ?");
-    if (!$userStmt) {
-        throw new Exception("Database error: " . $conn->error);
-    }
-    $userStmt->bind_param("i", $userId);
-    $userStmt->execute();
-    $userResult = $userStmt->get_result();
+    // Fetch user details using MongoDB ObjectId
+    $user = $db->users->findOne(['_id' => new MongoDB\BSON\ObjectId($userId)]);
 
-    if ($userResult->num_rows === 0) {
+    if (!$user) {
         echo json_encode(["error" => "User not found"]);
         exit;
     }
-    $user = $userResult->fetch_assoc();
-    $userStmt->close();
+    
+    $user = (array)$user;
 
     // Fetch election registrations
-    $registrationsStmt = $conn->prepare("SELECT e.title FROM user_elections ue JOIN elections e ON ue.election_id = e.id WHERE ue.user_id = ?");
-    $registrationsStmt->bind_param("i", $userId);
-    $registrationsStmt->execute();
-    $registrationsResult = $registrationsStmt->get_result();
-    $registrations = array_column($registrationsResult->fetch_all(MYSQLI_ASSOC), 'title');
-    $registrationsStmt->close();
+    $registrations = [];
+    $ueCursor = $db->user_elections->find(['user_id' => $userId]);
+    foreach ($ueCursor as $ue) {
+        $election = $db->elections->findOne(['_id' => new MongoDB\BSON\ObjectId((string)$ue['election_id'])]);
+        if ($election) {
+            $registrations[] = $election['title'];
+        }
+    }
 
     // Fetch voted elections
-    $votesStmt = $conn->prepare("SELECT e.title, v.vote_timestamp AS date FROM votes v JOIN elections e ON v.election_id = e.id WHERE v.username = (SELECT username FROM users WHERE id = ?)");
-    $votesStmt->bind_param("i", $userId);
-    $votesStmt->execute();
-    $votesResult = $votesStmt->get_result();
-    $votes = $votesResult->fetch_all(MYSQLI_ASSOC);
-    $votesStmt->close();
+    $votes = [];
+    $votesCursor = $db->votes->find(['username' => $user['username']]);
+    foreach ($votesCursor as $v) {
+        $election = $db->elections->findOne(['_id' => new MongoDB\BSON\ObjectId((string)$v['election_id'])]);
+        if ($election) {
+            $votes[] = [
+                'title' => $election['title'],
+                'date' => $v['vote_timestamp'] ?? null
+            ];
+        }
+    }
 
-    // Fetch contested posts (profile_photo is now a Cloudinary URL)
-    $contestsStmt = $conn->prepare("SELECT e.title AS election, c.postname, c.profile_photo AS contester_photo FROM contesters c JOIN elections e ON c.election_id = e.id WHERE c.name = (SELECT username FROM users WHERE id = ?)");
-    $contestsStmt->bind_param("i", $userId);
-    $contestsStmt->execute();
-    $contestsResult = $contestsStmt->get_result();
-    $contests = $contestsResult->fetch_all(MYSQLI_ASSOC);
-    $contestsStmt->close();
+    // Fetch contested posts
+    $contests = [];
+    $contestsCursor = $db->contesters->find(['name' => $user['username']]);
+    foreach ($contestsCursor as $c) {
+        $c = (array)$c;
+        $election = $db->elections->findOne(['_id' => new MongoDB\BSON\ObjectId((string)$c['election_id'])]);
+        if ($election) {
+            $contests[] = [
+                'election' => $election['title'],
+                'postname' => $c['postname'],
+                'contester_photo' => $c['profile_photo'] ?? null
+            ];
+        }
+    }
 
-    // Resolve profile photo: prefer contester photo (Cloudinary), fall back to user's photo
-    $profilePhotoRaw = $user['profile_photo'];
+    // Resolve profile photo
+    $profilePhotoRaw = $user['profile_photo'] ?? null;
     if (!empty($contests) && !empty($contests[0]['contester_photo'])) {
         $profilePhotoRaw = $contests[0]['contester_photo'];
     }
@@ -86,7 +92,7 @@ try {
     // Prepare JSON response
     $userData = [
         "username" => $user['username'],
-        "fullname" => $user['full_name'],
+        "fullname" => $user['name'] ?? '', 
         "email" => $user['email'],
         "registrations" => $registrations,
         "votes" => $votes,
@@ -100,4 +106,3 @@ try {
     error_log("Error fetching user info: " . $e->getMessage());
     echo json_encode(["error" => "Error fetching user details"]);
 }
-?>
