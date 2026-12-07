@@ -9,80 +9,85 @@ error_reporting(E_ALL);
 require_once __DIR__ . '/conn.php';
 require_once __DIR__ . '/cloudinary.php';
 
+use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
+
 if (empty($_SESSION["username"])) {
     header("Location: login.php");
     exit();
 }
 
-$candidateUserId = isset($_GET['user_id']) ? (int)$_GET['user_id'] : 0;
-if ($candidateUserId <= 0) {
+$candidateUserId = isset($_GET['user_id']) ? trim($_GET['user_id']) : '';
+if (empty($candidateUserId)) {
     header("Location: index.php");
     exit();
 }
 
-// ────────────────────────────────────────────────────────────
-// Fetch the candidate's user record
-// ────────────────────────────────────────────────────────────
 try {
-    $uStmt = $conn->prepare("
-        SELECT id, username, name AS full_name, email, profile_photo, date AS registered_at
-        FROM users WHERE id = ?
-    ");
-    $uStmt->execute([$candidateUserId]);
-    $user = $uStmt->fetch(PDO::FETCH_ASSOC);
+    $user = $db->users->findOne(['_id' => new ObjectId($candidateUserId)]);
 
     if (!$user) {
         header("Location: index.php");
         exit();
     }
-} catch (PDOException $e) {
+    
+    $userArr = (array)$user;
+    $userArr['id'] = (string)$userArr['_id'];
+    $userArr['full_name'] = $userArr['name'] ?? '';
+    $userArr['registered_at'] = isset($userArr['date']) && $userArr['date'] instanceof UTCDateTime 
+        ? $userArr['date']->toDateTime()->format('Y-m-d H:i:s') : null;
+        
+} catch (Exception $e) {
     error_log("Candidate fetch error: " . $e->getMessage());
     header("Location: index.php");
     exit();
 }
 
-// ────────────────────────────────────────────────────────────
-// Fetch all this candidate's approved applications
-// ────────────────────────────────────────────────────────────
 try {
-    $cStmt = $conn->prepare("
-        SELECT c.id, c.postname, c.bio, c.votes, c.profile_photo, c.date AS applied_at,
-               e.id AS election_id, e.title AS election_title,
-               e.status AS election_status,
-               e.start_date AS election_start_date,
-               e.end_date AS election_end_date,
-               e.manual_status, e.manual_until
-        FROM contesters c
-        JOIN elections e ON c.election_id = e.id
-        WHERE c.user_id = ? AND c.status = 'approved'
-        ORDER BY c.date DESC
-    ");
-    $cStmt->execute([$candidateUserId]);
-    $applications = $cStmt->fetchAll(PDO::FETCH_ASSOC);
-
-    // Attach derived election status
-    foreach ($applications as &$app) {
-        $app['live_election_status'] = effectiveElectionStatus([
-            'status'        => $app['election_status'],
-            'start_date'    => $app['election_start_date'],
-            'end_date'      => $app['election_end_date'],
-            'manual_status' => $app['manual_status'],
-            'manual_until'  => $app['manual_until'],
-        ]);
+    $cursor = $db->contesters->find(
+        ['user_id' => $candidateUserId, 'status' => 'approved'],
+        ['sort' => ['date' => -1]]
+    );
+    
+    $applications = [];
+    foreach ($cursor as $c) {
+        $cArr = (array)$c;
+        $cArr['id'] = (string)$cArr['_id'];
+        $cArr['applied_at'] = isset($cArr['date']) && $cArr['date'] instanceof UTCDateTime 
+            ? $cArr['date']->toDateTime()->format('Y-m-d H:i:s') : null;
+            
+        $e = $db->elections->findOne(['_id' => new ObjectId((string)$cArr['election_id'])]);
+        if ($e) {
+            $eArr = (array)$e;
+            $cArr['election_title'] = $eArr['title'];
+            $cArr['election_status'] = $eArr['status'] ?? 'upcoming';
+            $cArr['election_start_date'] = $eArr['start_date'] ?? null;
+            $cArr['election_end_date'] = $eArr['end_date'] ?? null;
+            $cArr['manual_status'] = $eArr['manual_status'] ?? null;
+            $cArr['manual_until'] = $eArr['manual_until'] ?? null;
+            
+            $cArr['live_election_status'] = effectiveElectionStatus([
+                'status'        => $cArr['election_status'],
+                'start_date'    => $cArr['election_start_date'],
+                'end_date'      => $cArr['election_end_date'],
+                'manual_status' => $cArr['manual_status'],
+                'manual_until'  => $cArr['manual_until'],
+            ]);
+        } else {
+            $cArr['election_title'] = 'Unknown Election';
+            $cArr['live_election_status'] = 'upcoming';
+        }
+        
+        $applications[] = $cArr;
     }
-    unset($app);
-
-} catch (PDOException $e) {
+} catch (Exception $e) {
     error_log("Candidate applications fetch error: " . $e->getMessage());
     $applications = [];
 }
 
-// ────────────────────────────────────────────────────────────
-// Resolve displayable avatar
-// ────────────────────────────────────────────────────────────
 $avatar = defaultAvatarUrl();
-if (!empty($user['profile_photo']) && preg_match('#^https?://#i', $user['profile_photo'])) {
-    $avatar = $user['profile_photo'];
+if (!empty($userArr['profile_photo']) && preg_match('#^https?://#i', $userArr['profile_photo'])) {
+    $avatar = $userArr['profile_photo'];
 }
 
 if ($avatar === defaultAvatarUrl() && !empty($applications)) {
@@ -92,11 +97,11 @@ if ($avatar === defaultAvatarUrl() && !empty($applications)) {
     }
 }
 
-$displayName = !empty($user['full_name']) ? $user['full_name'] : $user['username'];
+$displayName = !empty($userArr['full_name']) ? $userArr['full_name'] : $userArr['username'];
 
 $totalVotes = 0;
 foreach ($applications as $a) {
-    $totalVotes += (int)$a['votes'];
+    $totalVotes += (int)($a['votes'] ?? 0);
 }
 ?>
 
@@ -349,7 +354,7 @@ foreach ($applications as $a) {
 
         <div class="candidate-profile-info">
             <h1><?php echo htmlspecialchars($displayName); ?></h1>
-            <div class="candidate-username">@<?php echo htmlspecialchars($user['username']); ?></div>
+            <div class="candidate-username">@<?php echo htmlspecialchars($userArr['username']); ?></div>
 
             <div class="candidate-stats-inline">
                 <span class="candidate-stat-pill">
@@ -358,9 +363,9 @@ foreach ($applications as $a) {
                 <span class="candidate-stat-pill">
                     <i class="fas fa-user-tie"></i> <?php echo count($applications); ?> position<?php echo count($applications) === 1 ? '' : 's'; ?>
                 </span>
-                <?php if (!empty($user['registered_at'])): ?>
+                <?php if (!empty($userArr['registered_at'])): ?>
                     <span class="candidate-stat-pill">
-                        <i class="far fa-calendar-alt"></i> Joined <?php echo date('M Y', strtotime($user['registered_at'])); ?>
+                        <i class="far fa-calendar-alt"></i> Joined <?php echo date('M Y', strtotime($userArr['registered_at'])); ?>
                     </span>
                 <?php endif; ?>
             </div>
@@ -391,7 +396,7 @@ foreach ($applications as $a) {
                         </div>
                     </div>
                     <div class="application-votes">
-                        <i class="fas fa-vote-yea"></i> <?php echo number_format($app['votes']); ?>
+                        <i class="fas fa-vote-yea"></i> <?php echo number_format($app['votes'] ?? 0); ?>
                     </div>
                 </div>
 
@@ -402,7 +407,7 @@ foreach ($applications as $a) {
                 <?php endif; ?>
 
                 <div class="application-meta">
-                    <span><i class="far fa-clock"></i> Applied <?php echo date('M d, Y', strtotime($app['applied_at'])); ?></span>
+                    <span><i class="far fa-clock"></i> Applied <?php echo $app['applied_at'] ? date('M d, Y', strtotime($app['applied_at'])) : 'N/A'; ?></span>
                 </div>
             </div>
         <?php endforeach; ?>
