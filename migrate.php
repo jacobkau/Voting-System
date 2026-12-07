@@ -1,6 +1,8 @@
 <?php
 require 'vendor/autoload.php';
 
+use MongoDB\BSON\Binary;
+
 // 1. Connect to Aiven MySQL
 $mysqli = new mysqli();
 $mysqli->ssl_set(NULL, NULL, __DIR__ . '/ca.pem', NULL, NULL); // Load ca.pem
@@ -40,14 +42,22 @@ foreach ($tables as $table) {
     
     // Convert MySQL rows to PHP arrays (MongoDB documents)
     while ($row = $result->fetch_assoc()) {
-        // Optional: Convert IDs and timestamps if needed
-        // $row['id'] = (int)$row['id']; 
+        
+        // --- NEW CODE: Handle Binary Data (BLOBs) ---
+        foreach ($row as $key => $value) {
+            // If the value is a string and contains invalid UTF-8 (like an image)
+            if (is_string($value) && !mb_check_encoding($value, 'UTF-8')) {
+                // Convert it to a MongoDB Binary object
+                $row[$key] = new Binary($value, Binary::TYPE_GENERIC);
+            }
+        }
+        // --------------------------------------------
+
         $data[] = $row;
     }
 
     if (!empty($data)) {
-        // Insert into MongoDB. Note: MongoDB handles batching automatically, 
-        // but for massive tables, you might want to chunk this.
+        // Insert into MongoDB
         $insertResult = $collection->insertMany($data);
         echo "Inserted " . $insertResult->getInsertedCount() . " documents into $table.\n";
     } else {
