@@ -28,7 +28,7 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
         fputcsv($out, ['ID', 'Username', 'Event Type', 'Description', 'Date (EAT)']);
         
         foreach ($cursor as $r) {
-            $dateStr = isset($r['date']) ? $r['date']->toDateTime()->format('Y-m-d H:i:s') : '';
+            $dateStr = formatLogDate($r['date'] ?? null, 'Y-m-d H:i:s');
             fputcsv($out, [
                 (string)$r['_id'],
                 $r['username'] ?? '',
@@ -43,6 +43,19 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
         error_log("Activity log CSV error: " . $e->getMessage());
         exit;
     }
+}
+
+// Helper to safely format dates (handles both Mongo UTCDateTime and legacy strings)
+function formatLogDate($date, $format = 'M d, Y H:i:s') {
+    if (!$date) return '—';
+    if ($date instanceof UTCDateTime) {
+        return $date->toDateTime()->format($format);
+    }
+    if (is_string($date)) {
+        $ts = strtotime($date);
+        return $ts ? date($format, $ts) : $date;
+    }
+    return '—';
 }
 
 $actionMessage = "";
@@ -461,7 +474,7 @@ $hasFilters = $filterSearch || $filterType || $filterUsername || $filterDateFrom
                     <?php foreach ($logs as $log): ?>
                         <?php
                         [$icon, $cls] = eventIcon($log['event_type'] ?? '');
-                        $when = !empty($log['date']) ? $log['date']->toDateTime()->getTimestamp() : null;
+                        $when = $log['date'] ?? null;
                         ?>
                         <tr>
                             <td data-label="ID" style="color:#9ca3af; font-size:12px;">#<?= htmlspecialchars(substr((string)$log['_id'], -6)) ?></td>
@@ -483,14 +496,14 @@ $hasFilters = $filterSearch || $filterType || $filterUsername || $filterDateFrom
                                                           <?= json_encode($log['event_type'] ?? '', JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
                                                           <?= json_encode($log['username'] ?? '', JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
                                                           <?= json_encode($log['event_description'] ?? '', JSON_HEX_APOS | JSON_HEX_QUOT) ?>,
-                                                          <?= json_encode($when ? date('Y-m-d H:i:s', $when) : '', JSON_HEX_APOS | JSON_HEX_QUOT) ?>)'>
+                                                          <?= json_encode(formatLogDate($when, "Y-m-d H:i:s"), JSON_HEX_APOS | JSON_HEX_QUOT) ?>)'>
                                     <?= htmlspecialchars($log['event_description'] ?? '—') ?>
                                 </div>
                             </td>
                             <td data-label="Date">
                                 <div class="al-date">
-                                    <strong><?= $when ? date('M d, Y', $when) : '—' ?></strong>
-                                    <?= $when ? date('H:i:s', $when) : '' ?>
+                                    <strong><?= formatLogDate($when, 'M d, Y') ?></strong>
+                                    <?= $when ? formatLogDate($when, 'H:i:s') : '' ?>
                                 </div>
                             </td>
                         </tr>
