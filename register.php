@@ -19,7 +19,10 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
     $name = trim($_POST['name']);
     $email = trim($_POST['email']);
     $password = trim($_POST['password']);
-    $selectedElections = isset($_POST['elections']) ? $_POST['elections'] : [];
+    
+    // Ensure elections is an array
+    $selectedElections = isset($_POST['elections']) && is_array($_POST['elections']) ? $_POST['elections'] : [];
+    
     $profilePhoto = $_FILES['profile_photo'] ?? null;
 
     if (empty($username) || empty($name) || empty($email) || empty($password) || empty($selectedElections)) {
@@ -80,8 +83,11 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
                     $registeredCount = 0;
                     foreach ($selectedElections as $electionId) {
                         try {
+                            // Ensure we are casting to string for consistency
+                            $electionIdStr = (string)$electionId;
+                            
                             $db->user_elections->updateOne(
-                                ['user_id' => $userId, 'election_id' => $electionId],
+                                ['user_id' => $userId, 'election_id' => $electionIdStr],
                                 ['$setOnInsert' => ['created_at' => new UTCDateTime()]],
                                 ['upsert' => true]
                             );
