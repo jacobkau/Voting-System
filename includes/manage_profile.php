@@ -2,20 +2,18 @@
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
-include("conn.php");
-
-// Cloudinary helpers (uploadToCloudinary, extractPublicIdFromUrl, defaultAvatarUrl)
+require_once __DIR__ . '/../conn.php';
 require_once __DIR__ . '/../cloudinary.php';
 
-// Admin Authentication
+use MongoDB\BSON\ObjectId;
+
 if (!isset($_SESSION['admin_id'])) {
     header("Location: admin_login.php");
     exit();
 }
 
-$adminId = $_SESSION['admin_id'];
+$adminId = (string)$_SESSION['admin_id'];
 
-// Helper: resolve an image URL — Cloudinary only, fall back to system default
 function resolveImageUrl($value) {
     if (!empty($value) && preg_match('#^https?://#i', $value)) {
         return $value;
@@ -23,26 +21,22 @@ function resolveImageUrl($value) {
     return defaultAvatarUrl();
 }
 
-// Fetch Admin Details
 $username = $name = $email = '';
 $profilePhoto = '';
 try {
-    $stmt = $conn->prepare("SELECT username, name, email, profile_photo FROM admin WHERE id = ?");
-    $stmt->execute([$adminId]);
-    $result = $stmt->fetch(PDO::FETCH_ASSOC);
+    $admin = $db->admin->findOne(['_id' => new ObjectId($adminId)]);
     
-    if ($result) {
-        $username = $result['username'];
-        $name = $result['name'];
-        $email = $result['email'];
-        $profilePhoto = $result['profile_photo'];
+    if ($admin) {
+        $username = $admin['username'];
+        $name = $admin['name'] ?? '';
+        $email = $admin['email'] ?? '';
+        $profilePhoto = $admin['profile_photo'] ?? '';
     }
 } catch (Exception $e) {
     error_log("Admin settings fetch error: " . $e->getMessage());
     $errorMsg = "Error fetching admin details. Please try again.";
 }
 
-// Handle Form Submission
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['update_settings'])) {
     $newName = trim($_POST['name']);
     $newEmail = trim($_POST['email']);
@@ -53,7 +47,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['update_settings'])) {
     $oldPublicIdToDelete = null;
 
     try {
-        // Handle new photo upload
         if (!empty($_FILES['profile_photo']['name']) && $_FILES['profile_photo']['error'] === UPLOAD_ERR_OK) {
             $uploadedUrl = uploadToCloudinary($_FILES['profile_photo']['tmp_name'], 'admins');
             if ($uploadedUrl) {
@@ -65,29 +58,33 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['update_settings'])) {
                 $errorMsg = "Failed to upload profile photo. Please try again.";
             }
         }
-        // Handle explicit photo removal
         elseif ($removePhoto && !empty($profilePhoto)) {
             $oldPublicIdToDelete = extractPublicIdFromUrl($profilePhoto);
             $newProfilePhotoUrl = null;
         }
 
         if (!isset($errorMsg)) {
+            $updateData = [
+                'name' => $newName,
+                'email' => $newEmail,
+                'profile_photo' => $newProfilePhotoUrl
+            ];
+
             if (!empty($newPassword)) {
-                $hashedPassword = password_hash($newPassword, PASSWORD_DEFAULT);
-                $stmt = $conn->prepare("UPDATE admin SET name = ?, email = ?, password = ?, profile_photo = ? WHERE id = ?");
-                $stmt->execute([$newName, $newEmail, $hashedPassword, $newProfilePhotoUrl, $adminId]);
-            } else {
-                $stmt = $conn->prepare("UPDATE admin SET name = ?, email = ?, profile_photo = ? WHERE id = ?");
-                $stmt->execute([$newName, $newEmail, $newProfilePhotoUrl, $adminId]);
+                $updateData['password'] = password_hash($newPassword, PASSWORD_DEFAULT);
             }
 
-            if ($stmt->rowCount() > 0) {
+            $result = $db->admin->updateOne(
+                ['_id' => new ObjectId($adminId)],
+                ['$set' => $updateData]
+            );
+
+            if ($result->getModifiedCount() > 0) {
                 $successMsg = "Admin settings updated successfully.";
             } else {
                 $successMsg = "No changes were made.";
             }
 
-            // Delete old Cloudinary image after successful DB update
             if ($oldPublicIdToDelete) {
                 try {
                     $upload = new \Cloudinary\Api\Upload\UploadApi();
@@ -97,16 +94,12 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['update_settings'])) {
                 }
             }
 
-            // Refetch admin details
-            $stmt = $conn->prepare("SELECT username, name, email, profile_photo FROM admin WHERE id = ?");
-            $stmt->execute([$adminId]);
-            $result = $stmt->fetch(PDO::FETCH_ASSOC);
-            
-            if ($result) {
-                $username = $result['username'];
-                $name = $result['name'];
-                $email = $result['email'];
-                $profilePhoto = $result['profile_photo'];
+            $admin = $db->admin->findOne(['_id' => new ObjectId($adminId)]);
+            if ($admin) {
+                $username = $admin['username'];
+                $name = $admin['name'] ?? '';
+                $email = $admin['email'] ?? '';
+                $profilePhoto = $admin['profile_photo'] ?? '';
             }
         }
 
@@ -116,7 +109,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['update_settings'])) {
     }
 }
 
-// Resolve display URL (Cloudinary only, falls back to system default)
 $profilePhotoDisplay = resolveImageUrl($profilePhoto);
 ?>
 
