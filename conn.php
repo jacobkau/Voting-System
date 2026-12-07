@@ -19,9 +19,6 @@ if (!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])
 
 // =====================================================================
 // 3. SESSION SAVE PATH
-//    Must run BEFORE session_start(). If a session is already active
-//    (e.g. a page called session_start() before including conn.php),
-//    we silently skip — PHP wouldn't allow the change anyway.
 // =====================================================================
 $sessCandidates = [
     session_save_path(),
@@ -49,7 +46,6 @@ if ($chosenSessionPath === null) {
 }
 
 if ($chosenSessionPath !== null) {
-    // Only set the save path if no session has been opened yet
     if (session_status() === PHP_SESSION_NONE) {
         session_save_path($chosenSessionPath);
     }
@@ -108,8 +104,9 @@ if (php_sapi_name() !== 'cli'
 }
 
 // =====================================================================
-// 6. DATABASE CONNECTION
+// 6. DATABASE CONNECTION (MONGODB VERSION)
 // =====================================================================
+require_once __DIR__ . '/vendor/autoload.php';
 
 if (!function_exists('conn_fail')) {
     function conn_fail(string $logMessage): void {
@@ -129,52 +126,32 @@ if (!function_exists('conn_fail')) {
     }
 }
 
-$uri = getenv('AIVEN_DATABASE_URL');
+// Get the MongoDB URI from your Render Environment Variables
+$mongoUri = getenv('MONGO_URI');
 
-if (!$uri) {
-    conn_fail("AIVEN_DATABASE_URL is missing from the environment.");
+if (!$mongoUri) {
+    conn_fail("MONGO_URI is missing from the environment.");
 }
-
-$fields = parse_url($uri);
-
-if (!$fields || !isset($fields["host"])) {
-    conn_fail("AIVEN_DATABASE_URL is malformed: " . substr($uri, 0, 30) . "...");
-}
-
-$dsn  = "mysql:host=" . $fields["host"];
-$dsn .= ";port=" . ($fields["port"] ?? '27643');
-$dsn .= ";dbname=defaultdb;charset=utf8mb4";
-
-$options = [
-    PDO::ATTR_ERRMODE                      => PDO::ERRMODE_EXCEPTION,
-    PDO::MYSQL_ATTR_SSL_CA                 => __DIR__ . '/ca.pem',
-    PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true,
-];
 
 try {
-    $user = $fields["user"] ?? 'avnadmin';
-    $pass = $fields["pass"] ?? '';
-
-    $db   = new PDO($dsn, $user, $pass, $options);
-    $conn = $db;
-
-    try {
-        $conn->exec("SET time_zone = '+03:00'");
-    } catch (PDOException $e) {
-        error_log("Could not set MySQL session timezone: " . $e->getMessage());
-    }
-
+    // Connect to MongoDB Atlas
+    $client = new MongoDB\Client($mongoUri);
+    
+    // Select the database (make sure this matches the name in your migrate.php)
+    $db = $client->voting_system_db; 
+    
 } catch (Exception $e) {
-    conn_fail("DB connection failed: " . $e->getMessage());
+    conn_fail("MongoDB connection failed: " . $e->getMessage());
 }
 
 // =====================================================================
 // 7. ELECTION STATUS HELPER
 // =====================================================================
 if (!function_exists('effectiveElectionStatus')) {
-
     function effectiveElectionStatus(array $e): string {
-        // 1. Manual override in force?
+        // Note: In MongoDB, field names might be different if you didn't rename them.
+        // Assuming they migrated as 'manual_status', 'manual_until', 'start_date', 'end_date'
+        
         if (!empty($e['manual_status'])) {
             if (empty($e['manual_until'])) {
                 return $e['manual_status'];
@@ -184,7 +161,6 @@ if (!function_exists('effectiveElectionStatus')) {
             }
         }
 
-        // 2. Derive from dates
         $now   = time();
         $start = !empty($e['start_date']) ? strtotime($e['start_date']) : null;
         $end   = !empty($e['end_date'])   ? strtotime($e['end_date'])   : null;
