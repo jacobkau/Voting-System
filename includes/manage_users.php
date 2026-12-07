@@ -2,16 +2,17 @@
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
-require_once __DIR__ . '/conn.php';
+require_once __DIR__ . '/../conn.php';
 require_once __DIR__ . '/../cloudinary.php';
 
-// Admin Authentication
+use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
+
 if (!isset($_SESSION['admin_id']) && !isset($_SESSION['username'])) {
     header("Location: admin_login.php");
     exit();
 }
 
-// Helper: resolve to a Cloudinary URL or the system default
 if (!function_exists('resolveUserImageUrl')) {
     function resolveUserImageUrl($value) {
         if (!empty($value) && preg_match('#^https?://#i', $value)) {
@@ -21,84 +22,77 @@ if (!function_exists('resolveUserImageUrl')) {
     }
 }
 
-// ────────────────────────────────────────────────────────────
-// AJAX: get_user
-// ────────────────────────────────────────────────────────────
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['action'] == 'get_user') {
     header('Content-Type: application/json');
 
-    $userId = isset($_POST['user_id']) ? intval($_POST['user_id']) : 0;
+    $userId = isset($_POST['user_id']) ? trim($_POST['user_id']) : '';
 
-    if ($userId <= 0) {
+    if (empty($userId)) {
         echo json_encode(['error' => 'Invalid user ID']);
         exit();
     }
 
     try {
-        $userStmt = $conn->prepare("SELECT id, username, name as fullname, email, profile_photo, profile_photo_blob, profile_photo_type, date as registered_date FROM users WHERE id = ?");
-        $userStmt->execute([$userId]);
-        $user = $userStmt->fetch(PDO::FETCH_ASSOC);
+        $user = $db->users->findOne(['_id' => new ObjectId($userId)]);
 
         if (!$user) {
             echo json_encode(['error' => 'User not found']);
             exit();
         }
+        
+        $userArr = (array)$user;
 
-        // Registrations — include date + override columns so we can derive status
         $registrations = [];
         try {
-            $regStmt = $conn->prepare("
-                SELECT e.id, e.title,
-                       e.status,
-                       e.start_date,
-                       e.end_date,
-                       e.manual_status,
-                       e.manual_until
-                FROM user_elections ue
-                JOIN elections e ON ue.election_id = e.id
-                WHERE ue.user_id = ?
-                ORDER BY e.start_date DESC
-            ");
-            $regStmt->execute([$userId]);
-            $registrations = $regStmt->fetchAll(PDO::FETCH_ASSOC);
-
-            foreach ($registrations as &$reg) {
-                $reg['live_status'] = effectiveElectionStatus($reg);
+            $ueCursor = $db->user_elections->find(['user_id' => $userId]);
+            foreach ($ueCursor as $ue) {
+                $e = $db->elections->findOne(['_id' => new ObjectId((string)$ue['election_id'])]);
+                if ($e) {
+                    $eArr = (array)$e;
+                    $eArr['live_status'] = effectiveElectionStatus($eArr);
+                    $registrations[] = [
+                        'id' => (string)$eArr['_id'],
+                        'title' => $eArr['title'],
+                        'status' => $eArr['status'] ?? 'upcoming',
+                        'live_status' => $eArr['live_status']
+                    ];
+                }
             }
-            unset($reg);
         } catch (Exception $e) {
             $registrations = [];
         }
 
-        // Votes
         $votes = [];
         try {
-            $votesStmt = $conn->prepare("SELECT election_id, postname, candidate_name, voted_at FROM votes WHERE user_id = ? ORDER BY voted_at DESC");
-            $votesStmt->execute([$userId]);
-            $votes = $votesStmt->fetchAll(PDO::FETCH_ASSOC);
-
-            foreach ($votes as &$vote) {
-                $electionStmt = $conn->prepare("SELECT title FROM elections WHERE id = ?");
-                $electionStmt->execute([$vote['election_id']]);
-                $election = $electionStmt->fetch(PDO::FETCH_ASSOC);
-                $vote['title'] = $election['title'] ?? 'Unknown Election';
+            $votesCursor = $db->votes->find(['user_id' => $userId], ['sort' => ['voted_at' => -1]]);
+            foreach ($votesCursor as $v) {
+                $vArr = (array)$v;
+                $e = $db->elections->findOne(['_id' => new ObjectId((string)$vArr['election_id'])]);
+                $votes[] = [
+                    'election_id' => $vArr['election_id'],
+                    'postname' => $vArr['postname'],
+                    'candidate_name' => $vArr['candidate_name'],
+                    'voted_at' => isset($vArr['voted_at']) && $vArr['voted_at'] instanceof UTCDateTime 
+                        ? $vArr['voted_at']->toDateTime()->format('Y-m-d H:i:s') : null,
+                    'title' => $e ? $e['title'] : 'Unknown Election'
+                ];
             }
-            unset($vote);
         } catch (Exception $e) {
             $votes = [];
         }
 
-        // Contests
         $contests = [];
         try {
-            $contestsStmt = $conn->prepare("
-                SELECT c.postname, c.profile_photo AS contester_photo, e.title as election
-                FROM contesters c
-                JOIN elections e ON c.election_id = e.id
-                WHERE c.user_id = ?
-            ");
-            $contestsStmt->execute([$userId]);
-            $contests = $contestsStmt->fetchAll(PDO::FETCH_ASSOC);
+            $contestsCursor = $db->contesters->find(['user_id' => $userId]);
+            foreach ($contestsCursor as $c) {
+                $cArr = (array)$c;
+                $e = $db->elections->findOne(['_id' => new ObjectId((string)$cArr['election_id'])]);
+                $contests[] = [
+                    'postname' => $cArr['postname'],
+                    'contester_photo' => $cArr['profile_photo'] ?? null,
+                    'election' => $e ? $e['title'] : 'Unknown Election'
+                ];
+            }
         } catch (Exception $e) {
             $contests = [];
         }
@@ -107,69 +101,65 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
         $profilePhotoBlob = null;
         $profilePhotoType = null;
 
-        if (!empty($user['profile_photo_blob'])) {
-            $profilePhotoBlob = base64_encode($user['profile_photo_blob']);
-            $profilePhotoType = $user['profile_photo_type'];
+        if (!empty($userArr['profile_photo_blob'])) {
+            $blob = $userArr['profile_photo_blob'];
+            $profilePhotoBlob = base64_encode((string)$blob);
+            $profilePhotoType = $userArr['profile_photo_type'] ?? 'jpeg';
         } else {
-            $profilePhoto = resolveUserImageUrl($user['profile_photo']);
+            $profilePhoto = resolveUserImageUrl($userArr['profile_photo'] ?? '');
+        }
+
+        $registeredDate = null;
+        if (isset($userArr['date']) && $userArr['date'] instanceof UTCDateTime) {
+            $registeredDate = $userArr['date']->toDateTime()->format('Y-m-d H:i:s');
+        } elseif (isset($userArr['date'])) {
+            $registeredDate = $userArr['date'];
         }
 
         echo json_encode([
             'success'             => true,
-            'id'                  => $user['id'],
-            'username'            => $user['username'],
-            'fullname'            => $user['fullname'] ?? 'N/A',
-            'email'               => $user['email'],
+            'id'                  => (string)$userArr['_id'],
+            'username'            => $userArr['username'],
+            'fullname'            => $userArr['name'] ?? 'N/A',
+            'email'               => $userArr['email'],
             'profile_photo'       => $profilePhoto,
             'profile_photo_blob'  => $profilePhotoBlob,
             'profile_photo_type'  => $profilePhotoType,
-            'registered_date'     => $user['registered_date'],
+            'registered_date'     => $registeredDate,
             'registrations'       => $registrations,
             'votes'               => $votes,
             'contests'            => $contests
         ]);
 
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         echo json_encode(['error' => 'Database error: ' . $e->getMessage()]);
     }
     exit();
 }
 
-// ────────────────────────────────────────────────────────────
-// AJAX: delete_user
-// ────────────────────────────────────────────────────────────
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['action'] == 'delete_user') {
     header('Content-Type: application/json');
 
-    $userId = isset($_POST['user_id']) ? intval($_POST['user_id']) : 0;
+    $userId = isset($_POST['user_id']) ? trim($_POST['user_id']) : '';
 
-    if ($userId <= 0) {
+    if (empty($userId)) {
         echo json_encode(['success' => false, 'message' => 'Invalid user ID']);
         exit();
     }
 
     try {
-        $conn->beginTransaction();
-
         $cloudinaryUrls = [];
-        try {
-            $photoStmt = $conn->prepare("SELECT profile_photo FROM contesters WHERE user_id = ?");
-            $photoStmt->execute([$userId]);
-            foreach ($photoStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-                if (!empty($row['profile_photo'])) {
-                    $cloudinaryUrls[] = $row['profile_photo'];
-                }
+        $photoCursor = $db->contesters->find(['user_id' => $userId]);
+        foreach ($photoCursor as $row) {
+            if (!empty($row['profile_photo'])) {
+                $cloudinaryUrls[] = $row['profile_photo'];
             }
-        } catch (Exception $e) {
-            error_log("Could not fetch contester photos: " . $e->getMessage());
         }
 
-        $conn->prepare("DELETE FROM votes WHERE user_id = ?")->execute([$userId]);
-        $conn->prepare("DELETE FROM contesters WHERE user_id = ?")->execute([$userId]);
-        $conn->prepare("DELETE FROM user_elections WHERE user_id = ?")->execute([$userId]);
-        $conn->prepare("DELETE FROM users WHERE id = ?")->execute([$userId]);
-
-        $conn->commit();
+        $db->votes->deleteMany(['user_id' => $userId]);
+        $db->contesters->deleteMany(['user_id' => $userId]);
+        $db->user_elections->deleteMany(['user_id' => $userId]);
+        $db->users->deleteOne(['_id' => new ObjectId($userId)]);
 
         foreach ($cloudinaryUrls as $url) {
             $publicId = extractPublicIdFromUrl($url);
@@ -185,99 +175,101 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
 
         echo json_encode(['success' => true, 'message' => 'User deleted successfully']);
 
-    } catch (PDOException $e) {
-        $conn->rollBack();
+    } catch (Exception $e) {
         echo json_encode(['success' => false, 'message' => 'Database error: ' . $e->getMessage()]);
     }
     exit();
 }
 
-// ────────────────────────────────────────────────────────────
-// AJAX: register_election
-// ────────────────────────────────────────────────────────────
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['action'] == 'register_election') {
     header('Content-Type: application/json');
 
-    $userId = isset($_POST['user_id']) ? intval($_POST['user_id']) : 0;
-    $electionId = isset($_POST['election_id']) ? intval($_POST['election_id']) : 0;
+    $userId = isset($_POST['user_id']) ? trim($_POST['user_id']) : '';
+    $electionId = isset($_POST['election_id']) ? trim($_POST['election_id']) : '';
 
-    if ($userId <= 0 || $electionId <= 0) {
+    if (empty($userId) || empty($electionId)) {
         echo json_encode(['success' => false, 'message' => 'Invalid user ID or election ID']);
         exit();
     }
 
     try {
-        $stmt = $conn->prepare("INSERT IGNORE INTO user_elections (user_id, election_id) VALUES (?, ?)");
-        $stmt->execute([$userId, $electionId]);
+        $db->user_elections->updateOne(
+            ['user_id' => $userId, 'election_id' => $electionId],
+            ['$setOnInsert' => ['created_at' => new UTCDateTime()]],
+            ['upsert' => true]
+        );
 
         echo json_encode(['success' => true, 'message' => 'User registered to election successfully']);
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         echo json_encode(['success' => false, 'message' => 'Database error: ' . $e->getMessage()]);
     }
     exit();
 }
 
-// ────────────────────────────────────────────────────────────
-// AJAX: update_user
-// ────────────────────────────────────────────────────────────
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['action'] == 'update_user') {
     header('Content-Type: application/json');
 
-    $userId = isset($_POST['user_id']) ? intval($_POST['user_id']) : 0;
+    $userId = isset($_POST['user_id']) ? trim($_POST['user_id']) : '';
     $username = isset($_POST['username']) ? trim($_POST['username']) : '';
     $fullname = isset($_POST['fullname']) ? trim($_POST['fullname']) : '';
     $email = isset($_POST['email']) ? trim($_POST['email']) : '';
 
-    if ($userId <= 0 || empty($username) || empty($fullname) || empty($email)) {
+    if (empty($userId) || empty($username) || empty($fullname) || empty($email)) {
         echo json_encode(['success' => false, 'message' => 'All fields are required']);
         exit();
     }
 
     try {
-        $stmt = $conn->prepare("UPDATE users SET username = ?, name = ?, email = ? WHERE id = ?");
-        $stmt->execute([$username, $fullname, $email, $userId]);
+        $db->users->updateOne(
+            ['_id' => new ObjectId($userId)],
+            ['$set' => [
+                'username' => $username,
+                'name' => $fullname,
+                'email' => $email
+            ]]
+        );
 
         echo json_encode(['success' => true, 'message' => 'User updated successfully']);
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         echo json_encode(['success' => false, 'message' => 'Database error: ' . $e->getMessage()]);
     }
     exit();
 }
 
-// ────────────────────────────────────────────────────────────
-// Fetch all users
-// ────────────────────────────────────────────────────────────
 $users = [];
 $errorMessage = "";
 
 try {
-    $stmt = $conn->prepare("SELECT id, username, name as full_name, email, profile_photo, date as registered_date FROM users ORDER BY id");
-    $stmt->execute();
-    $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
-} catch (PDOException $e) {
+    $cursor = $db->users->find([], ['sort' => ['_id' => 1]]);
+    foreach ($cursor as $u) {
+        $uArr = (array)$u;
+        $uArr['id'] = (string)$uArr['_id'];
+        $uArr['full_name'] = $uArr['name'] ?? 'N/A';
+        
+        if (isset($uArr['date']) && $uArr['date'] instanceof UTCDateTime) {
+            $uArr['registered_date'] = $uArr['date']->toDateTime()->format('Y-m-d H:i:s');
+        } else {
+            $uArr['registered_date'] = $uArr['date'] ?? null;
+        }
+        
+        $users[] = $uArr;
+    }
+} catch (Exception $e) {
     error_log("Error fetching users: " . $e->getMessage());
     $errorMessage = "Error loading users. Please try again later.";
 }
 
-// ────────────────────────────────────────────────────────────
-// Fetch all elections for registration dropdown — with derived status
-// ────────────────────────────────────────────────────────────
 $elections = [];
 try {
-    $electionStmt = $conn->prepare("
-        SELECT id, title, status, start_date, end_date, manual_status, manual_until
-        FROM elections
-        ORDER BY title
-    ");
-    $electionStmt->execute();
-    $electionsRaw = $electionStmt->fetchAll(PDO::FETCH_ASSOC);
-
-    foreach ($electionsRaw as &$e) {
-        $e['live_status'] = effectiveElectionStatus($e);
+    $cursor = $db->elections->find([], ['sort' => ['title' => 1]]);
+    foreach ($cursor as $e) {
+        $eArr = (array)$e;
+        $eArr['id'] = (string)$eArr['_id'];
+        $eArr['live_status'] = effectiveElectionStatus($eArr);
+        $elections[] = $eArr;
     }
-    unset($e);
 
-    usort($electionsRaw, function ($a, $b) {
+    usort($elections, function ($a, $b) {
         $order = ['active' => 1, 'upcoming' => 2, 'completed' => 3];
         $oa = $order[$a['live_status']] ?? 4;
         $ob = $order[$b['live_status']] ?? 4;
@@ -285,14 +277,11 @@ try {
         return strcmp($a['title'], $b['title']);
     });
 
-    $elections = $electionsRaw;
-
-} catch (PDOException $e) {
+} catch (Exception $e) {
     $elections = [];
 }
 ?>
 
-<!-- ============================ STYLES ============================ -->
 <style>
     .mu-page .header {
         text-align: left;
@@ -607,7 +596,6 @@ try {
     }
 </style>
 
-<!-- ============================ CONTENT ============================ -->
 <div class="mu-page">
 
     <div class="header">
@@ -640,22 +628,22 @@ try {
                 <tbody>
                     <?php foreach ($users as $user): ?>
                         <tr>
-                            <td><?php echo htmlspecialchars($user['id']); ?></td>
+                            <td title="<?php echo htmlspecialchars($user['id']); ?>">...<?php echo htmlspecialchars(substr($user['id'], -6)); ?></td>
                             <td><?php echo htmlspecialchars($user['username']); ?></td>
                             <td><?php echo htmlspecialchars($user['full_name'] ?? 'N/A'); ?></td>
                             <td><?php echo htmlspecialchars($user['email']); ?></td>
                             <td><?php echo $user['registered_date'] ? date('M d, Y', strtotime($user['registered_date'])) : 'N/A'; ?></td>
                             <td>
-                                <button class="btn btn-view" onclick="showUserInfo(<?php echo $user['id']; ?>)">
+                                <button class="btn btn-view" onclick="showUserInfo('<?php echo $user['id']; ?>')">
                                     <i class="fas fa-eye"></i> View
                                 </button>
-                                <button class="btn btn-edit" onclick="editUser(<?php echo $user['id']; ?>, <?php echo htmlspecialchars(json_encode($user['username'])); ?>, <?php echo htmlspecialchars(json_encode($user['full_name'])); ?>, <?php echo htmlspecialchars(json_encode($user['email'])); ?>)">
+                                <button class="btn btn-edit" onclick="editUser('<?php echo $user['id']; ?>', <?php echo htmlspecialchars(json_encode($user['username'])); ?>, <?php echo htmlspecialchars(json_encode($user['full_name'])); ?>, <?php echo htmlspecialchars(json_encode($user['email'])); ?>)">
                                     <i class="fas fa-edit"></i> Edit
                                 </button>
-                                <button class="btn btn-delete" onclick="deleteUser(<?php echo $user['id']; ?>)">
+                                <button class="btn btn-delete" onclick="deleteUser('<?php echo $user['id']; ?>')">
                                     <i class="fas fa-trash"></i> Delete
                                 </button>
-                                <button class="btn btn-register" onclick="showRegisterModal(<?php echo $user['id']; ?>, <?php echo htmlspecialchars(json_encode($user['username'])); ?>)">
+                                <button class="btn btn-register" onclick="showRegisterModal('<?php echo $user['id']; ?>', <?php echo htmlspecialchars(json_encode($user['username'])); ?>)">
                                     <i class="fas fa-plus"></i> Register Election
                                 </button>
                             </td>
@@ -666,7 +654,6 @@ try {
         </div>
     <?php endif; ?>
 
-    <!-- User Info Modal -->
     <div id="userModal" class="modal">
         <div class="modal-content">
             <div class="modal-header">
@@ -682,7 +669,6 @@ try {
         </div>
     </div>
 
-    <!-- Edit User Modal -->
     <div id="editModal" class="modal">
         <div class="modal-content">
             <div class="modal-header">
@@ -710,7 +696,6 @@ try {
         </div>
     </div>
 
-    <!-- Register Election Modal -->
     <div id="registerModal" class="modal">
         <div class="modal-content">
             <div class="modal-header">
@@ -742,12 +727,8 @@ try {
     </div>
 </div>
 
-<!-- ============================ SCRIPTS ============================ -->
 <script>
 (function() {
-    /* ───────────────────────────────────────────────────────────
-       View user
-       ─────────────────────────────────────────────────────────── */
     window.showUserInfo = async function(userId) {
         const modal = document.getElementById('userModal');
         const modalBody = document.getElementById('modalBody');
@@ -755,7 +736,7 @@ try {
 
         modal.style.display = 'block';
         modalBody.innerHTML = `<div class="loading"><div class="spinner"></div>Loading user information...</div>`;
-        modalTitle.textContent = `User Information - ID: ${userId}`;
+        modalTitle.textContent = `User Information`;
 
         try {
             const response = await fetch('manage_users.php', {
@@ -809,9 +790,6 @@ try {
         `;
     }
 
-    /* ───────────────────────────────────────────────────────────
-       Edit user
-       ─────────────────────────────────────────────────────────── */
     window.editUser = function(id, username, fullname, email) {
         document.getElementById('edit_user_id').value = id;
         document.getElementById('edit_username').value = username;
@@ -844,9 +822,6 @@ try {
         }
     });
 
-    /* ───────────────────────────────────────────────────────────
-       Delete user
-       ─────────────────────────────────────────────────────────── */
     window.deleteUser = function(userId) {
         if (confirm('Are you sure you want to delete this user? This action cannot be undone and will delete all votes, applications, and registrations associated with this user.')) {
             fetch('manage_users.php', {
@@ -866,9 +841,6 @@ try {
         }
     };
 
-    /* ───────────────────────────────────────────────────────────
-       Register to election
-       ─────────────────────────────────────────────────────────── */
     window.showRegisterModal = function(userId, username) {
         document.getElementById('register_user_id').value = userId;
         document.getElementById('register_username').value = username;
@@ -905,9 +877,6 @@ try {
         }
     });
 
-    /* ───────────────────────────────────────────────────────────
-       Helpers
-       ─────────────────────────────────────────────────────────── */
     window.closeModal = function() {
         document.getElementById('userModal').style.display = 'none';
     };
@@ -927,14 +896,12 @@ try {
         return div.innerHTML;
     }
 
-    // Close modal when clicking dark overlay
     window.addEventListener('click', function(event) {
         if (event.target.classList && event.target.classList.contains('modal')) {
             event.target.style.display = 'none';
         }
     });
 
-    // Close modals on Escape
     document.addEventListener('keydown', function(e) {
         if (e.key === 'Escape') {
             document.querySelectorAll('.modal').forEach(m => m.style.display = 'none');
