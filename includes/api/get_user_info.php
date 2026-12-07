@@ -2,17 +2,17 @@
 if (session_status() == PHP_SESSION_NONE) {
     session_start();
 }
-require_once __DIR__ . '/../conn.php'; 
-
-// Cloudinary helpers (uploadToCloudinary, extractPublicIdFromUrl, Configuration)
+require_once __DIR__ . '/../conn.php';
 require_once __DIR__ . '/../cloudinary.php';
 
+// Validate user ID (MongoDB uses string ObjectIds, but we check if it's a valid string)
 $userId = isset($_GET['id']) ? $_GET['id'] : null;
 if (!$userId) {
     echo json_encode(["error" => "Invalid user ID"]);
     exit;
 }
 
+// Helper: build a displayable image URL from either a Cloudinary URL or a legacy filename
 function resolveImageUrl($value, $folder = 'faces', $default = 'faces/default.png') {
     if (empty($value)) {
         return $default;
@@ -90,7 +90,7 @@ try {
     // Prepare JSON response
     $userData = [
         "username" => $user['username'],
-        "fullname" => $user['name'] ?? '', 
+        "fullname" => $user['name'] ?? '', // Assuming your DB column is 'name'
         "email" => $user['email'],
         "registrations" => $registrations,
         "votes" => $votes,
