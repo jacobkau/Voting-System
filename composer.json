@@ -1,6 +1,7 @@
 {
     "require": {
-        "cloudinary/cloudinary_php": "^2.0"
+        "cloudinary/cloudinary_php": "^2.0",
+        "mongodb/mongodb": "^1.18"
     },
     "config": {
         "optimize-autoloader": true
