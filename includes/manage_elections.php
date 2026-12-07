@@ -1,33 +1,27 @@
 <?php
-// Start output buffering from the very first line. This ensures that any
-// stray PHP warning (e.g. from conn.php's session functions when a session
-// is already active) goes into the buffer and can be discarded by ob_clean()
-// inside the AJAX handlers — keeping JSON responses clean.
 ob_start();
 
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
-require_once __DIR__ . '/conn.php';
+require_once __DIR__ . '/../conn.php';
+
+use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
 
 if (!isset($_SESSION['admin_id'])) {
     header("Location: admin_login.php");
     exit();
 }
 
-// ─────────────────────────────────────────────────────────────
-// AJAX: manage posts for an election
-// ─────────────────────────────────────────────────────────────
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax_action'])) {
-    // Discard any warnings that were buffered before this point
-    // (e.g. session warnings from conn.php) so the JSON goes out clean.
     while (ob_get_level() > 0) {
         ob_end_clean();
     }
     header('Content-Type: application/json');
 
     if ($_POST['ajax_action'] == 'add_post') {
-        $electionId = intval($_POST['election_id']);
+        $electionId = trim($_POST['election_id']);
         $postName   = trim($_POST['postname']);
 
         if (empty($postName)) {
@@ -36,75 +30,81 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax_action'])) {
         }
 
         try {
-            $checkStmt = $conn->prepare("SELECT id FROM election_posts WHERE election_id = ? AND postname = ?");
-            $checkStmt->execute([$electionId, $postName]);
-            if ($checkStmt->rowCount() > 0) {
+            $check = $db->election_posts->countDocuments(['election_id' => $electionId, 'postname' => $postName]);
+            if ($check > 0) {
                 echo json_encode(['success' => false, 'message' => 'This post already exists for this election']);
                 exit();
             }
 
-            $stmt = $conn->prepare("INSERT INTO election_posts (election_id, postname) VALUES (?, ?)");
-            $stmt->execute([$electionId, $postName]);
-            $newId = $conn->lastInsertId();
+            $result = $db->election_posts->insertOne([
+                'election_id' => $electionId,
+                'postname' => $postName,
+                'created_at' => new UTCDateTime()
+            ]);
 
             echo json_encode([
                 'success'  => true,
                 'message'  => 'Post added successfully',
-                'id'       => $newId,
+                'id'       => (string)$result->getInsertedId(),
                 'postname' => $postName
             ]);
-        } catch (PDOException $e) {
+        } catch (Exception $e) {
             echo json_encode(['success' => false, 'message' => 'Database error: ' . $e->getMessage()]);
         }
         exit();
     }
 
     if ($_POST['ajax_action'] == 'delete_post') {
-        $postId = intval($_POST['post_id']);
+        $postId = trim($_POST['post_id']);
 
         try {
-            $checkStmt = $conn->prepare("
-                SELECT id FROM contesters
-                WHERE postname = (SELECT postname FROM election_posts WHERE id = ?)
-                  AND election_id = (SELECT election_id FROM election_posts WHERE id = ?)
-            ");
-            $checkStmt->execute([$postId, $postId]);
-            if ($checkStmt->rowCount() > 0) {
+            $objectId = new ObjectId($postId);
+            $post = $db->election_posts->findOne(['_id' => $objectId]);
+            if (!$post) {
+                echo json_encode(['success' => false, 'message' => 'Post not found']);
+                exit();
+            }
+
+            $check = $db->contesters->countDocuments([
+                'election_id' => $post['election_id'],
+                'postname' => $post['postname']
+            ]);
+            
+            if ($check > 0) {
                 echo json_encode(['success' => false, 'message' => 'Cannot delete post with existing candidates']);
                 exit();
             }
 
-            $stmt = $conn->prepare("DELETE FROM election_posts WHERE id = ?");
-            $stmt->execute([$postId]);
-
+            $db->election_posts->deleteOne(['_id' => $objectId]);
             echo json_encode(['success' => true, 'message' => 'Post deleted successfully']);
-        } catch (PDOException $e) {
+        } catch (Exception $e) {
             echo json_encode(['success' => false, 'message' => 'Database error: ' . $e->getMessage()]);
         }
         exit();
     }
 
     if ($_POST['ajax_action'] == 'get_posts') {
-        $electionId = intval($_POST['election_id']);
+        $electionId = trim($_POST['election_id']);
 
         try {
-            $stmt = $conn->prepare("SELECT id, postname FROM election_posts WHERE election_id = ? ORDER BY postname");
-            $stmt->execute([$electionId]);
-            $posts = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
+            $cursor = $db->election_posts->find(['election_id' => $electionId], ['sort' => ['postname' => 1]]);
+            $posts = [];
+            foreach ($cursor as $p) {
+                $posts[] = [
+                    'id' => (string)$p['_id'],
+                    'postname' => $p['postname']
+                ];
+            }
             echo json_encode(['success' => true, 'posts' => $posts]);
-        } catch (PDOException $e) {
+        } catch (Exception $e) {
             echo json_encode(['success' => false, 'message' => 'Database error: ' . $e->getMessage()]);
         }
         exit();
     }
 }
 
-// ─────────────────────────────────────────────────────────────
-// Handle Edit Election — extending the period happens here
-// ─────────────────────────────────────────────────────────────
 if (isset($_POST['edit_election'])) {
-    $electionId  = intval($_POST['election_id']);
+    $electionId  = trim($_POST['election_id']);
     $title       = trim($_POST['title']);
     $description = trim($_POST['description']);
     $start_date  = $_POST['start_date'];
@@ -116,12 +116,15 @@ if (isset($_POST['edit_election'])) {
         $errorMsg = "End date must be later than start date.";
     } else {
         try {
-            $stmt = $conn->prepare("
-                UPDATE elections
-                SET title = ?, description = ?, start_date = ?, end_date = ?
-                WHERE id = ?
-            ");
-            $stmt->execute([$title, $description, $start_date, $end_date, $electionId]);
+            $db->elections->updateOne(
+                ['_id' => new ObjectId($electionId)],
+                ['$set' => [
+                    'title' => $title,
+                    'description' => $description,
+                    'start_date' => $start_date,
+                    'end_date' => $end_date
+                ]]
+            );
 
             $oldEnd   = strtotime($_POST['__old_end'] ?? $end_date);
             $extended = strtotime($end_date) > $oldEnd;
@@ -129,62 +132,53 @@ if (isset($_POST['edit_election'])) {
             $successMsg = $extended
                 ? "Election period extended. The status will update automatically on the next page load."
                 : "Election updated successfully.";
-        } catch (PDOException $e) {
+        } catch (Exception $e) {
             $errorMsg = "Error updating election: " . $e->getMessage();
         }
     }
 }
 
-// ─────────────────────────────────────────────────────────────
-// Handle Delete Election
-// ─────────────────────────────────────────────────────────────
 if (isset($_POST['delete_election'])) {
-    $electionId = intval($_POST['election_id']);
+    $electionId = trim($_POST['election_id']);
 
     try {
-        $conn->beginTransaction();
+        $db->election_posts->deleteMany(['election_id' => $electionId]);
+        $db->user_elections->deleteMany(['election_id' => $electionId]);
+        $db->contesters->deleteMany(['election_id' => $electionId]);
+        $db->votes->deleteMany(['election_id' => $electionId]);
+        $db->elections->deleteOne(['_id' => new ObjectId($electionId)]);
 
-        $conn->prepare("DELETE FROM election_posts WHERE election_id = ?")->execute([$electionId]);
-        $conn->prepare("DELETE FROM user_elections WHERE election_id = ?")->execute([$electionId]);
-        $conn->prepare("DELETE FROM contesters WHERE election_id = ?")->execute([$electionId]);
-        $conn->prepare("DELETE FROM votes WHERE election_id = ?")->execute([$electionId]);
-        $conn->prepare("DELETE FROM elections WHERE id = ?")->execute([$electionId]);
-
-        $conn->commit();
         $successMsg = "Election deleted successfully.";
-    } catch (PDOException $e) {
-        $conn->rollBack();
+    } catch (Exception $e) {
         $errorMsg = "Error deleting election: " . $e->getMessage();
     }
 }
 
-// ─────────────────────────────────────────────────────────────
-// Handle election status updates (manual override)
-// ─────────────────────────────────────────────────────────────
 if (isset($_POST['update_election_status'])) {
-    $electionId = intval($_POST['election_id']);
+    $electionId = trim($_POST['election_id']);
     $override   = $_POST['status'] ?? 'auto';
 
     try {
         if ($override === 'auto' || $override === '') {
-            $conn->prepare("UPDATE elections SET manual_status = NULL, manual_until = NULL WHERE id = ?")
-                 ->execute([$electionId]);
+            $db->elections->updateOne(
+                ['_id' => new ObjectId($electionId)],
+                ['$set' => ['manual_status' => null, 'manual_until' => null]]
+            );
             $successMsg = "Election reverted to automatic scheduling.";
         } elseif (in_array($override, ['upcoming', 'active', 'completed'], true)) {
-            $conn->prepare("UPDATE elections SET manual_status = ? WHERE id = ?")
-                 ->execute([$override, $electionId]);
+            $db->elections->updateOne(
+                ['_id' => new ObjectId($electionId)],
+                ['$set' => ['manual_status' => $override]]
+            );
             $successMsg = "Election status manually set to " . ucfirst($override) . ".";
         } else {
             $errorMsg = "Invalid status value.";
         }
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         $errorMsg = "Error updating election status: " . $e->getMessage();
     }
 }
 
-// ─────────────────────────────────────────────────────────────
-// Add Election
-// ─────────────────────────────────────────────────────────────
 if (isset($_POST['add_election'])) {
     $title       = trim($_POST['title']);
     $description = trim($_POST['description'] ?? '');
@@ -198,68 +192,59 @@ if (isset($_POST['add_election'])) {
         $errorMsg = "End date must be later than start date.";
     } else {
         try {
-            $stmt = $conn->prepare("
-                INSERT INTO elections (title, description, start_date, end_date, status)
-                VALUES (?, ?, ?, ?, ?)
-            ");
-            if ($stmt->execute([$title, $description, $start_date, $end_date, $status])) {
-                $successMsg = "Election added successfully.";
-            } else {
-                $errorMsg = "Error adding election.";
-            }
-        } catch (PDOException $e) {
+            $db->elections->insertOne([
+                'title' => $title,
+                'description' => $description,
+                'start_date' => $start_date,
+                'end_date' => $end_date,
+                'status' => $status,
+                'created_at' => new UTCDateTime()
+            ]);
+            $successMsg = "Election added successfully.";
+        } catch (Exception $e) {
             error_log("Error adding election: " . $e->getMessage());
             $errorMsg = "Error adding election: " . htmlspecialchars($e->getMessage());
         }
     }
 }
 
-// ─────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────
-function getElections($conn) {
+function getElections($db) {
     try {
-        $result = $conn->query("SELECT * FROM elections ORDER BY id DESC");
+        $cursor = $db->elections->find([], ['sort' => ['_id' => -1]]);
         $elections = [];
-        if ($result && $result->rowCount() > 0) {
-            while ($row = $result->fetch(PDO::FETCH_ASSOC)) {
-                $elections[] = $row;
-            }
+        foreach ($cursor as $e) {
+            $eArr = (array)$e;
+            $eArr['id'] = (string)$eArr['_id'];
+            $elections[] = $eArr;
         }
         return $elections;
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         error_log("Error fetching elections: " . $e->getMessage());
         return [];
     }
 }
 
-function getCandidateCountForElection($conn, $electionId) {
+function getCandidateCountForElection($db, $electionId) {
     try {
-        $stmt = $conn->prepare("SELECT COUNT(c.id) as count FROM contesters c WHERE c.election_id = ?");
-        $stmt->execute([$electionId]);
-        $result = $stmt->fetch(PDO::FETCH_ASSOC);
-        return $result ? $result['count'] : 0;
-    } catch (PDOException $e) {
+        return $db->contesters->countDocuments(['election_id' => $electionId]);
+    } catch (Exception $e) {
         return 0;
     }
 }
 
-function getRegisteredVoterCountForElection($conn, $electionId) {
+function getRegisteredVoterCountForElection($db, $electionId) {
     try {
-        $stmt = $conn->prepare("SELECT COUNT(DISTINCT user_id) as count FROM user_elections WHERE election_id = ?");
-        $stmt->execute([$electionId]);
-        $result = $stmt->fetch(PDO::FETCH_ASSOC);
-        return $result ? $result['count'] : 0;
-    } catch (PDOException $e) {
+        return $db->user_elections->countDocuments(['election_id' => $electionId]);
+    } catch (Exception $e) {
         return 0;
     }
 }
 
-$elections = getElections($conn);
+$elections = getElections($db);
 
 $editElection = null;
 if (isset($_GET['edit_id'])) {
-    $editId = intval($_GET['edit_id']);
+    $editId = trim($_GET['edit_id']);
     foreach ($elections as $e) {
         if ($e['id'] == $editId) {
             $editElection = $e;
@@ -268,14 +253,11 @@ if (isset($_GET['edit_id'])) {
     }
 }
 
-// This is a normal page render (not AJAX) — discard the buffer to prevent
-// any stray warnings from leaking into the HTML, then continue.
 if (ob_get_level() > 0) {
     ob_end_clean();
 }
 ?>
 
-<!-- ============================ STYLES ============================ -->
 <style>
     .me-page .message { padding: 10px; margin: 10px 0; border-radius: 6px; font-size: 13px; }
     .me-page .message.success { background-color: #d4edda; color: #155724; border: 1px solid #c3e6cb; }
@@ -286,7 +268,6 @@ if (ob_get_level() > 0) {
     .me-page th { background-color: #f2f2f2; font-weight: bold; white-space: nowrap; }
     .me-page tr:hover { background-color: #f5f5f5; }
 
-    /* Row counter */
     .me-page th.row-num-col,
     .me-page td.row-num-col {
         width: 55px;
@@ -315,7 +296,6 @@ if (ob_get_level() > 0) {
         vertical-align: middle;
     }
 
-    /* Status dropdown */
     .me-page select.status-select {
         padding: 6px 8px;
         margin-right: 5px;
@@ -339,7 +319,6 @@ if (ob_get_level() > 0) {
         box-shadow: 0 0 0 3px rgba(44, 122, 123, 0.15);
     }
 
-    /* Election form */
     .me-page .election-form-container {
         width: 80%; max-width: 600px; margin: 20px auto;
         background-color: #fff; padding: 20px;
@@ -379,7 +358,6 @@ if (ob_get_level() > 0) {
     }
     .me-page .edit-hint i { margin-right: 6px; }
 
-    /* Buttons */
     .me-page .btn { display: inline-flex; align-items: center; gap: 5px;
            padding: 5px 10px; margin: 2px;
            border: none; border-radius: 4px; cursor: pointer;
@@ -392,7 +370,6 @@ if (ob_get_level() > 0) {
     .me-page .btn-sm      { padding: 4px 8px; font-size: 11px; }
     .me-page .btn:hover   { transform: translateY(-1px); opacity: 0.92; }
 
-    /* Row action form button (Update status) */
     .me-page td form button {
         background-color: #4CAF50; color: white; border: none;
         border-radius: 4px; cursor: pointer; padding: 6px 12px;
@@ -414,7 +391,6 @@ if (ob_get_level() > 0) {
         vertical-align: middle;
     }
 
-    /* Modal */
     .me-page .modal { display: none; position: fixed; z-index: 1000; left: 0; top: 0;
              width: 100%; height: 100%; overflow: auto;
              background-color: rgba(0, 0, 0, 0.6); }
@@ -444,7 +420,6 @@ if (ob_get_level() > 0) {
         cursor: wait;
     }
 
-    /* Add post form */
     .me-page .add-post-form { display: flex; gap: 10px; margin-top: 15px; align-items: stretch; }
     .me-page .add-post-form input {
         flex: 1; padding: 8px 10px; border: 1px solid #ddd;
@@ -489,7 +464,6 @@ if (ob_get_level() > 0) {
         font-size: 12px;
     }
 
-    /* Dark theme */
     body.dark-theme .me-page .election-form-container { background: #1e1e2e; }
     body.dark-theme .me-page .election-form-container h2 { color: #f3f4f6; }
     body.dark-theme .me-page table th { background: #2d2d3d; color: #cbd5e1; }
@@ -509,7 +483,6 @@ if (ob_get_level() > 0) {
     }
 </style>
 
-<!-- ============================ CONTENT ============================ -->
 <div class="me-page">
 
     <?php if (isset($successMsg)): ?>
@@ -600,7 +573,7 @@ if (ob_get_level() > 0) {
                         <tr>
                             <td class="row-num-col">
                                 <?php echo $rowNum++; ?>
-                                <span class="id-chip" title="Database ID">#<?php echo (int)$election['id']; ?></span>
+                                <span class="id-chip" title="Database ID">#<?php echo htmlspecialchars(substr($election['id'], -6)); ?></span>
                             </td>
                             <td><?php echo htmlspecialchars($election['title']); ?></td>
                             <td><?php echo htmlspecialchars(substr($election['description'] ?? '', 0, 50)) . (strlen($election['description'] ?? '') > 50 ? '...' : ''); ?></td>
@@ -614,8 +587,8 @@ if (ob_get_level() > 0) {
                                     <span class="manual-badge" title="Manually overridden by admin">MANUAL</span>
                                 <?php endif; ?>
                             </td>
-                            <td><?php echo getCandidateCountForElection($conn, $election['id']); ?></td>
-                            <td><?php echo getRegisteredVoterCountForElection($conn, $election['id']); ?></td>
+                            <td><?php echo getCandidateCountForElection($db, $election['id']); ?></td>
+                            <td><?php echo getRegisteredVoterCountForElection($db, $election['id']); ?></td>
                             <td>
                                 <form method="post" action="main.php?page=elections" style="display: inline-block; margin: 0;">
                                     <input type="hidden" name="election_id" value="<?php echo $election['id']; ?>">
@@ -633,11 +606,11 @@ if (ob_get_level() > 0) {
                                     <i class="fas fa-edit"></i> Edit
                                 </a>
 
-                                <button onclick="deleteElection(<?php echo $election['id']; ?>)" class="btn btn-delete btn-sm">
+                                <button onclick="deleteElection('<?php echo $election['id']; ?>')" class="btn btn-delete btn-sm">
                                     <i class="fas fa-trash"></i> Delete
                                 </button>
 
-                                <button onclick="managePosts(<?php echo $election['id']; ?>, '<?php echo htmlspecialchars(addslashes($election['title'])); ?>')" class="btn btn-posts btn-sm">
+                                <button onclick="managePosts('<?php echo $election['id']; ?>', '<?php echo htmlspecialchars(addslashes($election['title'])); ?>')" class="btn btn-posts btn-sm">
                                     <i class="fas fa-clipboard-list"></i> Manage Posts
                                 </button>
                             </td>
@@ -648,7 +621,6 @@ if (ob_get_level() > 0) {
         </div>
     <?php endif; ?>
 
-    <!-- Manage Posts Modal -->
     <div id="postsModal" class="modal">
         <div class="modal-content">
             <div class="modal-header">
@@ -671,19 +643,12 @@ if (ob_get_level() > 0) {
     </div>
 </div>
 
-<!-- ============================ SCRIPTS ============================ -->
 <script>
 (function() {
     let currentElectionId = null;
     const ajaxUrl     = 'manage_elections.php';
     const mainPageUrl = 'main.php?page=elections';
 
-    /**
-     * Fetch + parse JSON safely.
-     * If the server returns HTML (warnings, error pages, etc.), we print
-     * the raw response to the console and throw a clear error — instead of
-     * letting response.json() throw a cryptic SyntaxError.
-     */
     async function apiFetch(url, params) {
         const response = await fetch(url, {
             method: 'POST',
@@ -702,9 +667,6 @@ if (ob_get_level() > 0) {
         }
     }
 
-    // ─────────────────────────────────────────────────────────
-    // Modal open/close
-    // ─────────────────────────────────────────────────────────
     window.managePosts = function(electionId, electionTitle) {
         currentElectionId = electionId;
         document.getElementById('postsModalTitle').textContent = 'Manage Posts - ' + electionTitle;
@@ -717,9 +679,6 @@ if (ob_get_level() > 0) {
         currentElectionId = null;
     };
 
-    // ─────────────────────────────────────────────────────────
-    // Load posts
-    // ─────────────────────────────────────────────────────────
     async function loadPosts() {
         if (!currentElectionId) return;
 
@@ -739,7 +698,7 @@ if (ob_get_level() > 0) {
                     html += `
                         <div class="post-item">
                             <span>${escapeHtml(post.postname)}</span>
-                            <span class="delete-post" data-post-id="${post.id}" onclick="deletePost(${post.id}, this)">
+                            <span class="delete-post" data-post-id="${post.id}" onclick="deletePost('${post.id}', this)">
                                 <i class="fas fa-trash"></i> Delete
                             </span>
                         </div>
@@ -757,9 +716,6 @@ if (ob_get_level() > 0) {
         }
     }
 
-    // ─────────────────────────────────────────────────────────
-    // Add post — button resets after success/failure
-    // ─────────────────────────────────────────────────────────
     window.addPost = async function() {
         const input  = document.getElementById('newPostName');
         const btn    = document.getElementById('addPostBtn');
@@ -805,7 +761,6 @@ if (ob_get_level() > 0) {
             console.error('Error:', error);
             alert('Error adding post. Check console for details.');
         } finally {
-            // ALWAYS reset the button so it can be used again
             if (btn) {
                 btn.disabled = false;
                 if (btnTxt) {
@@ -815,9 +770,6 @@ if (ob_get_level() > 0) {
         }
     };
 
-    // ─────────────────────────────────────────────────────────
-    // Delete post — spinner on the delete link
-    // ─────────────────────────────────────────────────────────
     window.deletePost = async function(postId, el) {
         if (!confirm('Are you sure you want to delete this post?')) return;
 
@@ -852,9 +804,6 @@ if (ob_get_level() > 0) {
         }
     };
 
-    // ─────────────────────────────────────────────────────────
-    // Delete election (unchanged)
-    // ─────────────────────────────────────────────────────────
     window.deleteElection = function(electionId) {
         if (confirm('Are you sure you want to delete this election? This will also delete all associated posts, candidates, votes, and user registrations. This action cannot be undone!')) {
             const form = document.createElement('form');
@@ -878,9 +827,6 @@ if (ob_get_level() > 0) {
         }
     };
 
-    // ─────────────────────────────────────────────────────────
-    // Helpers
-    // ─────────────────────────────────────────────────────────
     function escapeHtml(text) {
         if (text === null || text === undefined) return '';
         const div = document.createElement('div');
