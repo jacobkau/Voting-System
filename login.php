@@ -1,6 +1,6 @@
 <?php
 session_start();
-include("conn.php");
+require_once __DIR__ . '/conn.php';
 
 $error = "";
 
@@ -9,23 +9,19 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($
     $password = trim($_POST['password']);
 
     try {
-        $stmt = $conn->prepare("SELECT id, username, name, email, profile_photo, password FROM users WHERE username = ?");
-        $stmt->execute([$username]);
+        $user = $db->users->findOne(['username' => $username]);
         
-        if ($stmt->rowCount() == 1) {
-            $row = $stmt->fetch(PDO::FETCH_ASSOC);
-            
-            if (password_verify($password, $row['password'])) {
+        if ($user) {
+            if (password_verify($password, $user['password'])) {
                 session_regenerate_id(true);
 
-                $_SESSION['user_id'] = $row['id'];
-                $_SESSION['username'] = $row['username'];
-                $_SESSION['full_name'] = $row['name'];
-                $_SESSION['email'] = $row['email'];
+                $_SESSION['user_id'] = (string)$user['_id'];
+                $_SESSION['username'] = $user['username'];
+                $_SESSION['full_name'] = $user['name'] ?? '';
+                $_SESSION['email'] = $user['email'] ?? '';
                 
-                // Resolve Cloudinary avatar URL
-                if (!empty($row['profile_photo']) && preg_match('#^https?://#i', $row['profile_photo'])) {
-                    $_SESSION['profile_photo'] = $row['profile_photo'];
+                if (!empty($user['profile_photo']) && preg_match('#^https?://#i', $user['profile_photo'])) {
+                    $_SESSION['profile_photo'] = $user['profile_photo'];
                 } else {
                     $_SESSION['profile_photo'] = null;
                 }
@@ -40,8 +36,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($
         } else {
             $error = "Username not found. Please check your username or <a href='register.php'>register here</a>.";
         }
-        $stmt->closeCursor();
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         error_log("Login error: " . $e->getMessage());
         $error = "An error occurred during login. Please try again later.";
     }
@@ -186,7 +181,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($
 
         body.dark-theme .form-input::placeholder { color: #6b7280; }
 
-        /* Autofill overrides */
         .form-input:-webkit-autofill,
         .form-input:-webkit-autofill:hover,
         .form-input:-webkit-autofill:focus {
@@ -373,7 +367,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($
             border-color: #2c7a7b;
         }
 
-        /* Responsive */
         @media (max-width: 480px) {
             .login-header { padding: 30px 20px; }
             .login-form   { padding: 25px 20px; }
@@ -457,7 +450,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($
         const usernameInput = document.getElementById('username');
         const passwordInput = document.getElementById('password');
 
-        // ---------- Theme management ----------
         function setTheme(theme) {
             const themeBtn = document.getElementById('themeToggleBtn');
             if (theme === 'light') {
@@ -488,7 +480,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($
             });
         }
 
-        // ---------- Form submission ----------
         if (form && loginBtn) {
             form.addEventListener('submit', function(e) {
                 if (!usernameInput.value.trim()) {
@@ -532,7 +523,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($
             }, 5000);
         }
 
-        // Reset loading state if user navigates back
         window.addEventListener('pageshow', function() {
             if (loginBtn) {
                 loginBtn.classList.remove('loading');
@@ -540,7 +530,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($
             }
         });
 
-        // Remove error message when user starts typing
         if (usernameInput) {
             usernameInput.addEventListener('focus', function() {
                 const error = document.querySelector('.error-message');
