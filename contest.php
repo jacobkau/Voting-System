@@ -9,32 +9,33 @@ error_reporting(E_ALL);
 require_once __DIR__ . '/conn.php';
 require_once __DIR__ . '/cloudinary.php';
 
+use MongoDB\BSON\ObjectId;
+
 if (empty($_SESSION["username"])) {
     header("Location: login.php");
     exit();
 }
 
-// ────────────────────────────────────────────────────────────
-// Fetch elections — filter by derived status in PHP
-// ────────────────────────────────────────────────────────────
 try {
-    $electionsStmt = $conn->prepare("
-        SELECT e.id, e.title, e.description, e.status,
-               e.start_date, e.end_date, e.manual_status, e.manual_until,
-               (SELECT COUNT(DISTINCT postname) FROM contesters
-                 WHERE election_id = e.id AND status = 'approved') AS positions_count,
-               (SELECT COUNT(*) FROM contesters
-                 WHERE election_id = e.id AND status = 'approved') AS candidates_count
-        FROM elections e
-        ORDER BY e.start_date DESC
-    ");
-    $electionsStmt->execute();
-    $allElections = $electionsStmt->fetchAll(PDO::FETCH_ASSOC);
-
-    foreach ($allElections as &$e) {
-        $e['live_status'] = effectiveElectionStatus($e);
+    $electionsCursor = $db->elections->find([], ['sort' => ['start_date' => -1]]);
+    $allElections = [];
+    foreach ($electionsCursor as $e) {
+        $eArr = (array)$e;
+        $eArr['id'] = (string)$eArr['_id'];
+        $eArr['live_status'] = effectiveElectionStatus($eArr);
+        
+        $eArr['positions_count'] = count($db->contesters->distinct('postname', [
+            'election_id' => $eArr['id'], 
+            'status' => 'approved'
+        ]));
+        
+        $eArr['candidates_count'] = $db->contesters->countDocuments([
+            'election_id' => $eArr['id'], 
+            'status' => 'approved'
+        ]);
+        
+        $allElections[] = $eArr;
     }
-    unset($e);
 
     usort($allElections, function ($a, $b) {
         $order = ['active' => 1, 'upcoming' => 2, 'completed' => 3];
@@ -46,22 +47,19 @@ try {
 
     $elections = $allElections;
 
-} catch (PDOException $e) {
+} catch (Exception $e) {
     error_log("Error fetching elections: " . $e->getMessage());
     $elections = [];
 }
 
-function getContesterImage($contester, $conn) {
+function getContesterImage($contester, $db) {
     if (!empty($contester['user_id'])) {
         try {
-            $stmt = $conn->prepare("SELECT profile_photo FROM users WHERE id = ?");
-            $stmt->execute([$contester['user_id']]);
-            $userRow = $stmt->fetch(PDO::FETCH_ASSOC);
-
-            if ($userRow && !empty($userRow['profile_photo']) && preg_match('#^https?://#i', $userRow['profile_photo'])) {
-                return $userRow['profile_photo'];
+            $user = $db->users->findOne(['_id' => new ObjectId((string)$contester['user_id'])]);
+            if ($user && !empty($user['profile_photo']) && preg_match('#^https?://#i', $user['profile_photo'])) {
+                return $user['profile_photo'];
             }
-        } catch (PDOException $e) {
+        } catch (Exception $e) {
             error_log("Contester live-avatar lookup error: " . $e->getMessage());
         }
     }
@@ -663,19 +661,18 @@ function getContesterImage($contester, $conn) {
                 $liveStatus = $election['live_status'];
                 $preview = [];
                 try {
-                    $pv = $conn->prepare("
-                        SELECT name FROM contesters
-                        WHERE election_id = ? AND status = 'approved'
-                        ORDER BY votes DESC, name ASC
-                        LIMIT 4
-                    ");
-                    $pv->execute([$election['id']]);
-                    $preview = $pv->fetchAll(PDO::FETCH_COLUMN);
-                } catch (PDOException $e) { $preview = []; }
+                    $pvCursor = $db->contesters->find(
+                        ['election_id' => $election['id'], 'status' => 'approved'],
+                        ['sort' => ['votes' => -1, 'name' => 1], 'limit' => 4, 'projection' => ['name' => 1]]
+                    );
+                    foreach ($pvCursor as $pv) {
+                        $preview[] = $pv['name'];
+                    }
+                } catch (Exception $e) { $preview = []; }
             ?>
             <div class="election-card"
-                 data-election-id="<?php echo (int)$election['id']; ?>"
-                 onclick="openContest(<?php echo (int)$election['id']; ?>, '<?php echo htmlspecialchars(addslashes($election['title'])); ?>')">
+                 data-election-id="<?php echo $election['id']; ?>"
+                 onclick="openContest('<?php echo $election['id']; ?>', '<?php echo htmlspecialchars(addslashes($election['title'])); ?>')">
 
                 <div class="election-card-header">
                     <h3><?php echo htmlspecialchars($election['title']); ?></h3>
