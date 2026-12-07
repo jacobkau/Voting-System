@@ -2,7 +2,7 @@
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
-require_once __DIR__ . '/conn.php';
+require_once __DIR__ . '/../conn.php';
 
 // Admin Authentication
 if (!isset($_SESSION['admin_id'])) {
@@ -10,25 +10,21 @@ if (!isset($_SESSION['admin_id'])) {
     exit();
 }
 
-// Fetch Summary Data
+// Fetch Summary Data using MongoDB
 try {
-    $electionsStmt = $conn->prepare("SELECT COUNT(*) as count FROM elections");
-    $electionsStmt->execute();
-    $totalElections = $electionsStmt->fetch(PDO::FETCH_ASSOC)['count'];
+    // 1. Total Elections
+    $totalElections = $db->elections->countDocuments();
 
-    $usersStmt = $conn->prepare("SELECT COUNT(*) as count FROM users");
-    $usersStmt->execute();
-    $totalUsers = $usersStmt->fetch(PDO::FETCH_ASSOC)['count'];
+    // 2. Total Registered Users
+    $totalUsers = $db->users->countDocuments();
 
-    $votesStmt = $conn->prepare("SELECT COUNT(*) as count FROM votes");
-    $votesStmt->execute();
-    $totalVotes = $votesStmt->fetch(PDO::FETCH_ASSOC)['count'];
+    // 3. Total Votes Cast
+    $totalVotes = $db->votes->countDocuments();
 
-    $contestersStmt = $conn->prepare("SELECT COUNT(*) as count FROM contesters");
-    $contestersStmt->execute();
-    $totalContesters = $contestersStmt->fetch(PDO::FETCH_ASSOC)['count'];
+    // 4. Total Candidates (Contesters)
+    $totalContesters = $db->contesters->countDocuments();
 
-} catch (PDOException $e) {
+} catch (Exception $e) {
     error_log("Error fetching dashboard data: " . $e->getMessage());
     $totalElections = 0;
     $totalUsers = 0;
