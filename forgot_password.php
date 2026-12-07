@@ -4,16 +4,14 @@ error_reporting(E_ALL);
 ini_set('display_errors', 1);
 ini_set('display_startup_errors', 1);
 
-include("conn.php");
+require_once __DIR__ . '/conn.php';
 
-// Load composer autoload if available
+use MongoDB\BSON\UTCDateTime;
+
 if (file_exists(__DIR__ . '/vendor/autoload.php')) {
     require_once __DIR__ . '/vendor/autoload.php';
 }
 
-// ============================================================
-// Rate limiting configuration
-// ============================================================
 const RL_EMAIL_MAX       = 3;   
 const RL_EMAIL_WINDOW    = 900;
 const RL_IP_MAX          = 10;  
@@ -21,9 +19,6 @@ const RL_IP_WINDOW       = 3600;
 const RL_COOLDOWN        = 60; 
 const RL_MAX_ACTIVE_TOKEN = 3;  
 
-/**
- * Get the client IP, honoring proxy headers used by Render/Cloudflare.
- */
 function clientIp(): string {
     foreach (['HTTP_CF_CONNECTING_IP', 'HTTP_X_FORWARDED_FOR', 'HTTP_X_REAL_IP'] as $key) {
         if (!empty($_SERVER[$key])) {
@@ -37,73 +32,57 @@ function clientIp(): string {
     return $_SERVER['REMOTE_ADDR'] ?? '0.0.0.0';
 }
 
-/**
- * Check whether the given email/IP has exceeded the reset limits.
- * Returns ['allowed' => bool, 'reason' => string].
- */
-function checkResetRateLimit(PDO $conn, string $email, string $ip): array {
-    // 1. Cooldown for this specific email
-    $stmt = $conn->prepare("
-        SELECT TIMESTAMPDIFF(SECOND, MAX(attempted_at), NOW()) AS elapsed
-        FROM password_reset_attempts
-        WHERE email = ?
-    ");
-    $stmt->execute([$email]);
-    $elapsed = $stmt->fetchColumn();
-
-    if ($elapsed !== null && $elapsed !== false && $elapsed < RL_COOLDOWN) {
-        $wait = RL_COOLDOWN - (int)$elapsed;
-        return ['allowed' => false, 'reason' => "Please wait {$wait} seconds before requesting another reset link."];
+function checkResetRateLimit($db, string $email, string $ip): array {
+    $lastAttempt = $db->password_reset_attempts->findOne(
+        ['email' => $email],
+        ['sort' => ['attempted_at' => -1]]
+    );
+    
+    if ($lastAttempt && isset($lastAttempt['attempted_at'])) {
+        $elapsed = time() - $lastAttempt['attempted_at']->toDateTime()->getTimestamp();
+        if ($elapsed < RL_COOLDOWN) {
+            $wait = RL_COOLDOWN - $elapsed;
+            return ['allowed' => false, 'reason' => "Please wait {$wait} seconds before requesting another reset link."];
+        }
     }
 
-    // 2. Per-email count in window
-    $stmt = $conn->prepare("
-        SELECT COUNT(*) FROM password_reset_attempts
-        WHERE email = ?
-          AND attempted_at > (NOW() - INTERVAL ? SECOND)
-    ");
-    $stmt->execute([$email, RL_EMAIL_WINDOW]);
-    if ((int)$stmt->fetchColumn() >= RL_EMAIL_MAX) {
+    $emailWindowStart = new UTCDateTime((time() - RL_EMAIL_WINDOW) * 1000);
+    $emailCount = $db->password_reset_attempts->countDocuments([
+        'email' => $email,
+        'attempted_at' => ['$gt' => $emailWindowStart]
+    ]);
+    if ($emailCount >= RL_EMAIL_MAX) {
         return ['allowed' => false, 'reason' => 'Too many reset requests for this email. Please try again later.'];
     }
 
-    // 3. Per-IP count in window
-    $stmt = $conn->prepare("
-        SELECT COUNT(*) FROM password_reset_attempts
-        WHERE ip_address = ?
-          AND attempted_at > (NOW() - INTERVAL ? SECOND)
-    ");
-    $stmt->execute([$ip, RL_IP_WINDOW]);
-    if ((int)$stmt->fetchColumn() >= RL_IP_MAX) {
+    $ipWindowStart = new UTCDateTime((time() - RL_IP_WINDOW) * 1000);
+    $ipCount = $db->password_reset_attempts->countDocuments([
+        'ip_address' => $ip,
+        'attempted_at' => ['$gt' => $ipWindowStart]
+    ]);
+    if ($ipCount >= RL_IP_MAX) {
         return ['allowed' => false, 'reason' => 'Too many reset requests from your network. Please try again later.'];
     }
 
     return ['allowed' => true, 'reason' => ''];
 }
 
-/**
- * Log an attempt (called after limits pass, regardless of whether email exists —
- * so we don't leak existence via rate-limit responses).
- */
-function logResetAttempt(PDO $conn, string $email, string $ip): void {
-    $stmt = $conn->prepare("INSERT INTO password_reset_attempts (email, ip_address) VALUES (?, ?)");
-    $stmt->execute([$email, $ip]);
+function logResetAttempt($db, string $email, string $ip): void {
+    $db->password_reset_attempts->insertOne([
+        'email' => $email,
+        'ip_address' => $ip,
+        'attempted_at' => new UTCDateTime()
+    ]);
 }
 
-/**
- * Delete expired tokens and old attempt rows. Cheap, run on every request.
- */
-function cleanupResetTables(PDO $conn): void {
-    // Remove expired tokens
-    $conn->exec("DELETE FROM password_reset_tokens WHERE expiry < NOW()");
-    // Keep attempt log for 24h
-    $conn->exec("DELETE FROM password_reset_attempts WHERE attempted_at < (NOW() - INTERVAL 1 DAY)");
+function cleanupResetTables($db): void {
+    $now = new UTCDateTime();
+    $db->password_reset_tokens->deleteMany(['expiry' => ['$lt' => $now]]);
+    
+    $oneDayAgo = new UTCDateTime((time() - 86400) * 1000);
+    $db->password_reset_attempts->deleteMany(['attempted_at' => ['$lt' => $oneDayAgo]]);
 }
 
-/**
- * Send a password reset email via EmailJS.
- * Returns true on success, false on failure.
- */
 function sendPasswordResetEmail(string $email, string $username, string $resetLink): bool {
     $serviceId  = getenv('EMAILJS_SERVICE_ID');
     $templateId = getenv('EMAILJS_TEMPLATE_ID');
@@ -153,9 +132,6 @@ function sendPasswordResetEmail(string $email, string $username, string $resetLi
     return false;
 }
 
-// ============================================================
-// Handle AJAX request
-// ============================================================
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
     header('Content-Type: application/json');
 
@@ -170,62 +146,54 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
     }
 
     try {
-        // Housekeeping first — keeps tables lean
-        cleanupResetTables($conn);
+        cleanupResetTables($db);
 
-        // Rate limit check
-        $limit = checkResetRateLimit($conn, $email, $ip);
+        $limit = checkResetRateLimit($db, $email, $ip);
         if (!$limit['allowed']) {
             $response['message'] = $limit['reason'];
             echo json_encode($response);
             exit();
         }
 
-        // Log the attempt now — before we know if the email exists —
-        // so responses look identical whether the account exists or not.
-        logResetAttempt($conn, $email, $ip);
+        logResetAttempt($db, $email, $ip);
 
-        $stmt = $conn->prepare("SELECT id, username FROM users WHERE email = ?");
-        $stmt->execute([$email]);
+        $user = $db->users->findOne(['email' => $email]);
 
-        if ($stmt->rowCount() == 1) {
-            $user     = $stmt->fetch(PDO::FETCH_ASSOC);
-            $user_id  = $user['id'];
+        if ($user) {
+            $user_id  = (string)$user['_id'];
             $username = $user['username'];
 
-            // ---- Cap active tokens per user ----
-            // Count non-expired tokens; delete the oldest if we're at the cap.
-            $countStmt = $conn->prepare("
-                SELECT COUNT(*) FROM password_reset_tokens
-                WHERE user_id = ? AND expiry > NOW()
-            ");
-            $countStmt->execute([$user_id]);
-            $activeCount = (int)$countStmt->fetchColumn();
+            $activeCount = $db->password_reset_tokens->countDocuments([
+                'user_id' => $user_id,
+                'expiry' => ['$gt' => new UTCDateTime()]
+            ]);
 
             if ($activeCount >= RL_MAX_ACTIVE_TOKEN) {
-                // Delete oldest active tokens to make room
-                $conn->prepare("
-                    DELETE FROM password_reset_tokens
-                    WHERE user_id = ?
-                      AND expiry > NOW()
-                    ORDER BY created_at ASC
-                    LIMIT ?
-                ")->execute([$user_id, $activeCount - RL_MAX_ACTIVE_TOKEN + 1]);
+                $toDelete = $activeCount - RL_MAX_ACTIVE_TOKEN + 1;
+                $oldTokens = $db->password_reset_tokens->find(
+                    ['user_id' => $user_id, 'expiry' => ['$gt' => new UTCDateTime()]],
+                    ['sort' => ['created_at' => 1], 'limit' => $toDelete]
+                );
+                
+                foreach ($oldTokens as $token) {
+                    $db->password_reset_tokens->deleteOne(['_id' => $token['_id']]);
+                }
             }
 
-            // ---- Generate new token ----
             $token  = bin2hex(random_bytes(32));
-            $expiry = date('Y-m-d H:i:s', strtotime('+1 hour'));
+            $expiry = new UTCDateTime((time() + 3600) * 1000);
 
-            $insertStmt = $conn->prepare("INSERT INTO password_reset_tokens (user_id, token, expiry) VALUES (?, ?, ?)");
-            $insertStmt->execute([$user_id, $token, $expiry]);
+            $db->password_reset_tokens->insertOne([
+                'user_id' => $user_id,
+                'token' => $token,
+                'expiry' => $expiry,
+                'created_at' => new UTCDateTime()
+            ]);
 
-            // ---- Build reset link (force HTTPS) ----
             $host = $_SERVER['HTTP_HOST'] ?? 'localhost';
             $uri  = rtrim(dirname($_SERVER['SCRIPT_NAME']), '/\\');
             $reset_link = "https://$host$uri/reset_password.php?token=$token";
 
-            // ---- Send ----
             if (sendPasswordResetEmail($email, $username, $reset_link)) {
                 $response['success'] = true;
                 $response['message'] = 'Reset link sent! Check your email.';
@@ -233,11 +201,10 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
                 $response['message'] = 'Email sending failed. Please try again.';
             }
         } else {
-            // Don't reveal whether the email exists
             $response['success'] = true;
             $response['message'] = 'If that email exists in our records, a reset link has been sent.';
         }
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         error_log("Password reset error: " . $e->getMessage());
         $response['message'] = 'An error occurred. Please try again.';
     }
@@ -580,7 +547,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
 
     <script>
     document.addEventListener('DOMContentLoaded', function() {
-        // ---------- Theme management ----------
         function setTheme(theme) {
             const themeBtn = document.getElementById('themeToggleBtn');
             if (theme === 'light') {
@@ -611,7 +577,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
             });
         }
 
-        // ---------- Form submission ----------
         document.getElementById('resetForm').addEventListener('submit', async function(e) {
             e.preventDefault();
 
@@ -631,7 +596,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
                 const formData = new FormData();
                 formData.append('ajax', '1');
                 formData.append('email', email.value);
-                // Include the CSRF token from the form
                 const csrfInput = document.querySelector('input[name="csrf_token"]');
                 if (csrfInput) {
                     formData.append('csrf_token', csrfInput.value);
