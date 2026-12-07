@@ -1,9 +1,8 @@
 <?php
 session_start();
 
-$isLocal = in_array($_SERVER['HTTP_HOST'] ?? '', ['localhost', '127.0.0.1', '::1']);
-ini_set('display_errors', $isLocal ? '1' : '0');
-ini_set('display_startup_errors', $isLocal ? '1' : '0');
+ini_set('display_errors', 1);
+ini_set('display_startup_errors', 1);
 error_reporting(E_ALL);
 
 require_once __DIR__ . '/conn.php';
