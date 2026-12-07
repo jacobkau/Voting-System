@@ -2,15 +2,18 @@
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
-require_once __DIR__ . '/conn.php';
+require_once __DIR__ . '/../conn.php';
 require_once __DIR__ . '/../cloudinary.php';
+
+use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
 
 if (!isset($_SESSION['admin_id'])) {
     header("Location: admin_login.php");
     exit();
 }
 
-$adminId = (int)$_SESSION['admin_id'];
+$adminId = (string)$_SESSION['admin_id'];
 $message = "";
 $messageType = "";
 
@@ -91,12 +94,13 @@ function sendDecisionEmail(string $email, string $userName, string $electionTitl
     return ['sent' => false, 'error' => $err];
 }
 
-function userHasVotesInElection(PDO $conn, int $userId, int $electionId): int {
+function userHasVotesInElection($db, string $userId, string $electionId): int {
     try {
-        $stmt = $conn->prepare("SELECT COUNT(*) FROM votes WHERE user_id = ? AND election_id = ?");
-        $stmt->execute([$userId, $electionId]);
-        return (int)$stmt->fetchColumn();
-    } catch (PDOException $e) {
+        return $db->votes->countDocuments([
+            'user_id' => $userId, 
+            'election_id' => $electionId
+        ]);
+    } catch (Exception $e) {
         error_log("Vote check error: " . $e->getMessage());
         return 0;
     }
@@ -106,108 +110,113 @@ function userHasVotesInElection(PDO $conn, int $userId, int $electionId): int {
 // Handle approve/reject/unapprove
 // ────────────────────────────────────────────────────────────
 if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['request_id'], $_POST['decision'])) {
-    $requestId = (int)$_POST['request_id'];
+    $requestId = trim($_POST['request_id']);
     $decision = $_POST['decision'];
     $reason = trim($_POST['reason'] ?? '');
 
     $returnStatus = $_POST['return_status'] ?? 'pending';
-    $returnElectionId = isset($_POST['return_election_id']) ? (int)$_POST['return_election_id'] : 0;
+    $returnElectionId = isset($_POST['return_election_id']) ? trim($_POST['return_election_id']) : '';
 
     if (!in_array($decision, ['approve', 'reject', 'unapprove'], true)) {
         $message = "Invalid decision.";
         $messageType = "error";
     } else {
         try {
-            $conn->beginTransaction();
-
-            $reqStmt = $conn->prepare("
-                SELECT r.*,
-                       u.username, u.name AS full_name, u.email,
-                       e.title AS election_title
-                FROM election_registration_requests r
-                JOIN users u ON r.user_id = u.id
-                JOIN elections e ON r.election_id = e.id
-                WHERE r.id = ?
-            ");
-            $reqStmt->execute([$requestId]);
-            $request = $reqStmt->fetch(PDO::FETCH_ASSOC);
-
+            $objectId = new ObjectId($requestId);
+            
+            // Fetch the request
+            $request = $db->election_registration_requests->findOne(['_id' => $objectId]);
             if (!$request) {
                 throw new Exception("Request not found.");
             }
 
+            // Fetch related data
+            $user = $db->users->findOne(['_id' => new ObjectId((string)$request['user_id'])]);
+            $election = $db->elections->findOne(['_id' => new ObjectId((string)$request['election_id'])]);
+
+            $username = $user['username'] ?? 'Unknown';
+            $full_name = $user['name'] ?? '';
+            $email = $user['email'] ?? '';
+            $election_title = $election['title'] ?? 'Unknown Election';
+
             if ($decision === 'approve') {
-                $conn->prepare("
-                    INSERT IGNORE INTO user_elections (user_id, election_id)
-                    VALUES (?, ?)
-                ")->execute([$request['user_id'], $request['election_id']]);
+                // Insert into user_elections (upsert prevents duplicates)
+                $db->user_elections->updateOne(
+                    ['user_id' => (string)$request['user_id'], 'election_id' => (string)$request['election_id']],
+                    ['$setOnInsert' => ['created_at' => new UTCDateTime()]],
+                    ['upsert' => true]
+                );
 
-                $conn->prepare("
-                    UPDATE election_registration_requests
-                    SET status = 'approved', reviewed_at = NOW(), reviewed_by = ?, rejection_reason = NULL
-                    WHERE id = ?
-                ")->execute([$adminId, $requestId]);
+                $db->election_registration_requests->updateOne(
+                    ['_id' => $objectId],
+                    ['$set' => [
+                        'status' => 'approved', 
+                        'reviewed_at' => new UTCDateTime(), 
+                        'reviewed_by' => $adminId, 
+                        'rejection_reason' => null
+                    ]]
+                );
 
-                $logDesc = "Approved voter registration: {$request['username']} for '{$request['election_title']}'";
-                $message = "Approved registration for {$request['username']}.";
+                $logDesc = "Approved voter registration: {$username} for '{$election_title}'";
+                $message = "Approved registration for {$username}.";
 
             } elseif ($decision === 'reject') {
-                $conn->prepare("
-                    UPDATE election_registration_requests
-                    SET status = 'rejected', reviewed_at = NOW(), reviewed_by = ?, rejection_reason = ?
-                    WHERE id = ?
-                ")->execute([$adminId, $reason ?: null, $requestId]);
+                $db->election_registration_requests->updateOne(
+                    ['_id' => $objectId],
+                    ['$set' => [
+                        'status' => 'rejected', 
+                        'reviewed_at' => new UTCDateTime(), 
+                        'reviewed_by' => $adminId, 
+                        'rejection_reason' => $reason ?: null
+                    ]]
+                );
 
-                $logDesc = "Rejected voter registration: {$request['username']} for '{$request['election_title']}'";
-                $message = "Rejected registration for {$request['username']}.";
+                $logDesc = "Rejected voter registration: {$username} for '{$election_title}'";
+                $message = "Rejected registration for {$username}.";
 
             } else { // unapprove
-                $voteCount = userHasVotesInElection($conn, (int)$request['user_id'], (int)$request['election_id']);
+                $voteCount = userHasVotesInElection($db, (string)$request['user_id'], (string)$request['election_id']);
                 if ($voteCount > 0) {
                     throw new Exception("Cannot unapprove — this voter has already cast {$voteCount} vote(s) in this election.");
                 }
 
-                $conn->prepare("
-                    DELETE FROM user_elections
-                    WHERE user_id = ? AND election_id = ?
-                ")->execute([$request['user_id'], $request['election_id']]);
+                // Remove from user_elections
+                $db->user_elections->deleteOne([
+                    'user_id' => (string)$request['user_id'], 
+                    'election_id' => (string)$request['election_id']
+                ]);
 
-                $conn->prepare("
-                    UPDATE election_registration_requests
-                    SET status = 'pending', reviewed_at = NULL, reviewed_by = NULL, rejection_reason = NULL
-                    WHERE id = ?
-                ")->execute([$requestId]);
+                $db->election_registration_requests->updateOne(
+                    ['_id' => $objectId],
+                    ['$set' => [
+                        'status' => 'pending', 
+                        'reviewed_at' => null, 
+                        'reviewed_by' => null, 
+                        'rejection_reason' => null
+                    ]]
+                );
 
-                $logDesc = "Unapproved voter registration: {$request['username']} for '{$request['election_title']}'";
-                $message = "Unapproved registration for {$request['username']}. The request is back in the pending queue.";
+                $logDesc = "Unapproved voter registration: {$username} for '{$election_title}'";
+                $message = "Unapproved registration for {$username}. The request is back in the pending queue.";
             }
 
-            $conn->prepare("
-                INSERT INTO event_log (username, event_type, event_description)
-                VALUES (?, 'Voter Registration Review', ?)
-            ")->execute([$_SESSION['username'] ?? 'admin', $logDesc]);
+            // Log the event
+            $db->event_log->insertOne([
+                'username' => $_SESSION['username'] ?? 'admin',
+                'event_type' => 'Voter Registration Review',
+                'event_description' => $logDesc,
+                'date' => new UTCDateTime()
+            ]);
 
-            $conn->commit();
             $messageType = "success";
 
-            $recipientName = !empty($request['full_name']) ? $request['full_name'] : $request['username'];
-
-            if ($decision === 'approve') {
-                $emailResult = sendDecisionEmail(
-                    $request['email'], $recipientName, $request['election_title'],
-                    'approved', ''
-                );
-            } elseif ($decision === 'reject') {
-                $emailResult = sendDecisionEmail(
-                    $request['email'], $recipientName, $request['election_title'],
-                    'rejected', $reason
-                );
-            } else {
-                $emailResult = sendDecisionEmail(
-                    $request['email'], $recipientName, $request['election_title'],
-                    'unapproved', $reason
-                );
-            }
+            // Send Email
+            $recipientName = !empty($full_name) ? $full_name : $username;
+            $emailResult = sendDecisionEmail(
+                $email, $recipientName, $election_title,
+                $decision === 'approve' ? 'approved' : ($decision === 'reject' ? 'rejected' : 'unapproved'), 
+                $reason
+            );
 
             if ($emailResult['sent']) {
                 $message .= " Email notification sent.";
@@ -216,7 +225,6 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['request_id'], $_POST[
             }
 
         } catch (Exception $e) {
-            if ($conn->inTransaction()) $conn->rollBack();
             error_log("Approve/reject/unapprove error: " . $e->getMessage());
             $message = $e->getMessage() ?: "Could not process the request. Please try again.";
             $messageType = "error";
@@ -225,104 +233,118 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['request_id'], $_POST[
 
     $redirect = 'main.php?page=voters'
               . '&status=' . urlencode($returnStatus)
-              . ($returnElectionId ? '&election_id=' . $returnElectionId : '')
+              . ($returnElectionId ? '&election_id=' . urlencode($returnElectionId) : '')
               . '&msg=' . urlencode($message)
               . '&msg_type=' . urlencode($messageType);
     header('Location: ' . $redirect);
     exit;
 }
 
-$filterElectionId = isset($_GET['election_id']) ? (int)$_GET['election_id'] : null;
+$filterElectionId = isset($_GET['election_id']) ? trim($_GET['election_id']) : null;
 $filterStatus = $_GET['status'] ?? 'pending';
 if (!in_array($filterStatus, ['pending', 'approved', 'rejected', 'all'], true)) {
     $filterStatus = 'pending';
 }
 
 // ────────────────────────────────────────────────────────────
-// Fetch all elections for the dropdown — with date/override columns
+// Fetch all elections for the dropdown
 // ────────────────────────────────────────────────────────────
-$allElectionsRaw = $conn->query("
-    SELECT id, title, status, start_date, end_date, manual_status, manual_until
-    FROM elections
-    ORDER BY id DESC
-")->fetchAll(PDO::FETCH_ASSOC);
+try {
+    $electionsCursor = $db->elections->find([], ['sort' => ['_id' => -1]]);
+    $allElectionsRaw = [];
+    foreach ($electionsCursor as $e) {
+        $eArr = (array)$e;
+        $eArr['id'] = (string)$eArr['_id'];
+        $eArr['live_status'] = effectiveElectionStatus($eArr);
+        $allElectionsRaw[] = $eArr;
+    }
 
-foreach ($allElectionsRaw as &$e) {
-    $e['live_status'] = effectiveElectionStatus($e);
+    usort($allElectionsRaw, function ($a, $b) {
+        $order = ['active' => 1, 'upcoming' => 2, 'completed' => 3];
+        $oa = $order[$a['live_status']] ?? 4;
+        $ob = $order[$b['live_status']] ?? 4;
+        if ($oa !== $ob) return $oa - $ob;
+        return strcmp($b['id'], $a['id']);
+    });
+
+    $elections = $allElectionsRaw;
+} catch (Exception $e) {
+    error_log("Elections fetch error: " . $e->getMessage());
+    $elections = [];
 }
-unset($e);
-
-usort($allElectionsRaw, function ($a, $b) {
-    $order = ['active' => 1, 'upcoming' => 2, 'completed' => 3];
-    $oa = $order[$a['live_status']] ?? 4;
-    $ob = $order[$b['live_status']] ?? 4;
-    if ($oa !== $ob) return $oa - $ob;
-    return $b['id'] - $a['id'];
-});
-
-$elections = $allElectionsRaw;
 
 // Build the requests query
-$where = [];
-$params = [];
-
+$filterQuery = [];
 if ($filterElectionId) {
-    $where[] = "r.election_id = ?";
-    $params[] = $filterElectionId;
+    $filterQuery['election_id'] = $filterElectionId;
 }
 if ($filterStatus !== 'all') {
-    $where[] = "r.status = ?";
-    $params[] = $filterStatus;
+    $filterQuery['status'] = $filterStatus;
 }
-$whereSql = $where ? ('WHERE ' . implode(' AND ', $where)) : '';
 
-$stmt = $conn->prepare("
-    SELECT
-        r.id, r.status, r.requested_at, r.reviewed_at, r.rejection_reason,
-        u.id AS user_id, u.username, u.name AS full_name, u.email, u.profile_photo,
-        e.id AS election_id, e.title AS election_title,
-        e.status AS election_status,
-        e.start_date AS election_start_date,
-        e.end_date AS election_end_date,
-        e.manual_status,
-        e.manual_until,
-        (SELECT COUNT(*) FROM votes v WHERE v.user_id = r.user_id AND v.election_id = r.election_id) AS votes_cast
-    FROM election_registration_requests r
-    JOIN users u ON r.user_id = u.id
-    JOIN elections e ON r.election_id = e.id
-    $whereSql
-    ORDER BY r.requested_at DESC
-");
-$stmt->execute($params);
-$requests = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-// Attach derived election status per request
-foreach ($requests as &$r) {
-    $r['live_election_status'] = effectiveElectionStatus([
-        'status'        => $r['election_status'],
-        'start_date'    => $r['election_start_date'],
-        'end_date'      => $r['election_end_date'],
-        'manual_status' => $r['manual_status'],
-        'manual_until'  => $r['manual_until'],
-    ]);
+try {
+    $requestsCursor = $db->election_registration_requests->find($filterQuery, ['sort' => ['requested_at' => -1]]);
+    $requests = [];
+    
+    foreach ($requestsCursor as $r) {
+        $rArr = (array)$r;
+        $rArr['id'] = (string)$rArr['_id'];
+        
+        // Fetch related User and Election
+        $u = $db->users->findOne(['_id' => new ObjectId((string)$rArr['user_id'])]);
+        $e = $db->elections->findOne(['_id' => new ObjectId((string)$rArr['election_id'])]);
+        
+        $rArr['username'] = $u['username'] ?? 'Unknown';
+        $rArr['full_name'] = $u['name'] ?? '';
+        $rArr['email'] = $u['email'] ?? '';
+        $rArr['profile_photo'] = $u['profile_photo'] ?? '';
+        
+        $rArr['election_title'] = $e['title'] ?? 'Unknown Election';
+        $rArr['election_status'] = $e['status'] ?? 'upcoming';
+        $rArr['election_start_date'] = $e['start_date'] ?? null;
+        $rArr['election_end_date'] = $e['end_date'] ?? null;
+        $rArr['manual_status'] = $e['manual_status'] ?? null;
+        $rArr['manual_until'] = $e['manual_until'] ?? null;
+        
+        // Format dates
+        $rArr['requested_at'] = isset($rArr['requested_at']) && $rArr['requested_at'] instanceof UTCDateTime 
+            ? $rArr['requested_at']->toDateTime()->format('Y-m-d H:i:s') : null;
+        $rArr['reviewed_at'] = isset($rArr['reviewed_at']) && $rArr['reviewed_at'] instanceof UTCDateTime 
+            ? $rArr['reviewed_at']->toDateTime()->format('Y-m-d H:i:s') : null;
+            
+        // Check votes cast
+        $rArr['votes_cast'] = userHasVotesInElection($db, (string)$rArr['user_id'], (string)$rArr['election_id']);
+        
+        // Attach derived election status
+        $rArr['live_election_status'] = effectiveElectionStatus([
+            'status'        => $rArr['election_status'],
+            'start_date'    => $rArr['election_start_date'],
+            'end_date'      => $rArr['election_end_date'],
+            'manual_status' => $rArr['manual_status'],
+            'manual_until'  => $rArr['manual_until'],
+        ]);
+        
+        $requests[] = $rArr;
+    }
+} catch (Exception $e) {
+    error_log("Requests fetch error: " . $e->getMessage());
+    $requests = [];
 }
-unset($r);
 
 // Counts for badges
-$countsStmt = $conn->query("
-    SELECT status, COUNT(*) AS c
-    FROM election_registration_requests
-    GROUP BY status
-");
 $counts = ['pending' => 0, 'approved' => 0, 'rejected' => 0];
-while ($row = $countsStmt->fetch(PDO::FETCH_ASSOC)) {
-    $counts[$row['status']] = (int)$row['c'];
+try {
+    $counts['pending'] = $db->election_registration_requests->countDocuments(['status' => 'pending']);
+    $counts['approved'] = $db->election_registration_requests->countDocuments(['status' => 'approved']);
+    $counts['rejected'] = $db->election_registration_requests->countDocuments(['status' => 'rejected']);
+} catch (Exception $e) {
+    error_log("Count error: " . $e->getMessage());
 }
 
-function tabUrl(string $status, ?int $electionId): string {
+function tabUrl(string $status, ?string $electionId): string {
     $url = '?page=voters&status=' . urlencode($status);
     if ($electionId) {
-        $url .= '&election_id=' . (int)$electionId;
+        $url .= '&election_id=' . urlencode($electionId);
     }
     return $url;
 }
@@ -729,7 +751,7 @@ function tabUrl(string $status, ?int $electionId): string {
                                         <input type="hidden" name="request_id" value="<?= $r['id'] ?>">
                                         <input type="hidden" name="decision" value="approve">
                                         <input type="hidden" name="return_status" value="<?= htmlspecialchars($filterStatus) ?>">
-                                        <input type="hidden" name="return_election_id" value="<?= (int)$filterElectionId ?>">
+                                        <input type="hidden" name="return_election_id" value="<?= htmlspecialchars($filterElectionId) ?>">
                                         <button type="submit" class="btn-approve">
                                             <i class="fas fa-check"></i> Approve
                                         </button>
@@ -740,7 +762,7 @@ function tabUrl(string $status, ?int $electionId): string {
                                         <input type="hidden" name="decision" value="reject">
                                         <input type="hidden" name="reason" value="">
                                         <input type="hidden" name="return_status" value="<?= htmlspecialchars($filterStatus) ?>">
-                                        <input type="hidden" name="return_election_id" value="<?= (int)$filterElectionId ?>">
+                                        <input type="hidden" name="return_election_id" value="<?= htmlspecialchars($filterElectionId) ?>">
                                         <button type="submit" class="btn-reject">
                                             <i class="fas fa-times"></i> Reject
                                         </button>
@@ -763,7 +785,7 @@ function tabUrl(string $status, ?int $electionId): string {
                                         <input type="hidden" name="decision" value="unapprove">
                                         <input type="hidden" name="reason" value="">
                                         <input type="hidden" name="return_status" value="<?= htmlspecialchars($filterStatus) ?>">
-                                        <input type="hidden" name="return_election_id" value="<?= (int)$filterElectionId ?>">
+                                        <input type="hidden" name="return_election_id" value="<?= htmlspecialchars($filterElectionId) ?>">
                                         <button type="submit" class="btn-unapprove">
                                             <i class="fas fa-undo"></i> Unapprove
                                         </button>
