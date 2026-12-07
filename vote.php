@@ -7,10 +7,11 @@ ini_set('display_startup_errors', $isLocal ? '1' : '0');
 error_reporting(E_ALL);
 
 require_once __DIR__ . '/conn.php';
-
 require_once __DIR__ . '/cloudinary.php';
 
-// Custom exception so we can distinguish "already voted" from real errors
+use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
+
 class DuplicateVoteException extends Exception {}
 
 if (empty($_SESSION["username"])) {
@@ -20,31 +21,24 @@ if (empty($_SESSION["username"])) {
 
 $username = $_SESSION["username"];
 
-// Get user ID
-$userStmt = $conn->prepare("SELECT id FROM users WHERE username = ?");
-$userStmt->execute([$username]);
-$user = $userStmt->fetch(PDO::FETCH_ASSOC);
-$userId = $user ? (int)$user['id'] : null;
+$user = $db->users->findOne(['username' => $username]);
+$userId = $user ? (string)$user['_id'] : null;
 
-// ─────────────────────────────────────────────────────────────
-// Fetch open elections — derived status, not the legacy column
-// ─────────────────────────────────────────────────────────────
-$allElectionsStmt = $conn->prepare("
-    SELECT id, title, status, start_date, end_date, manual_status, manual_until
-    FROM elections
-    ORDER BY id DESC
-");
-$allElectionsStmt->execute();
-$allElections = $allElectionsStmt->fetchAll(PDO::FETCH_ASSOC);
+$allElectionsCursor = $db->elections->find([], ['sort' => ['_id' => -1]]);
+$allElections = [];
+foreach ($allElectionsCursor as $e) {
+    $eArr = (array)$e;
+    $eArr['id'] = (string)$eArr['_id'];
+    $eArr['live_status'] = effectiveElectionStatus($eArr);
+    $allElections[] = $eArr;
+}
 
-// Filter using the shared helper so the rule is identical everywhere
 $openElections = array_values(array_filter($allElections, function ($e) {
-    return effectiveElectionStatus($e) === 'active';
+    return $e['live_status'] === 'active';
 }));
 
-// Get Election ID from URL or session
 $electionId = isset($_GET['election_id'])
-    ? intval($_GET['election_id'])
+    ? trim($_GET['election_id'])
     : (isset($_SESSION['selected_election']) ? $_SESSION['selected_election'] : null);
 
 if (isset($_GET['election_id'])) {
@@ -57,38 +51,35 @@ $successMessage = "";
 $election       = null;
 
 if ($electionId !== null) {
-    $electionCheckStmt = $conn->prepare("
-        SELECT id, title, status, start_date, end_date, manual_status, manual_until
-        FROM elections
-        WHERE id = ?
-    ");
-    $electionCheckStmt->execute([$electionId]);
-    $election = $electionCheckStmt->fetch(PDO::FETCH_ASSOC);
+    $election = $db->elections->findOne(['_id' => new ObjectId($electionId)]);
 
     if (!$election) {
         $errorMessage = "The selected election does not exist.";
     } else {
-        $liveStatus = effectiveElectionStatus($election);
+        $electionArr = (array)$election;
+        $liveStatus = effectiveElectionStatus($electionArr);
 
         if ($liveStatus !== 'active') {
             $errorMessage = "Voting is currently closed for this election. Status: " . $liveStatus;
         } else {
-            $userRegisteredStmt = $conn->prepare("SELECT 1 FROM user_elections WHERE user_id = ? AND election_id = ?");
-            $userRegisteredStmt->execute([$userId, $electionId]);
+            $userRegistered = $db->user_elections->countDocuments([
+                'user_id' => $userId,
+                'election_id' => $electionId
+            ]);
 
-            if ($userRegisteredStmt->rowCount() === 0) {
+            if ($userRegistered === 0) {
                 $errorMessage = "You are not registered for this election. Please register first.";
             } else {
-                $alreadyVotedStmt = $conn->prepare("SELECT 1 FROM votes WHERE user_id = ? AND election_id = ? LIMIT 1");
-                $alreadyVotedStmt->execute([$userId, $electionId]);
+                $alreadyVoted = $db->votes->countDocuments([
+                    'user_id' => $userId,
+                    'election_id' => $electionId
+                ]);
 
-                if ($alreadyVotedStmt->rowCount() > 0) {
+                if ($alreadyVoted > 0) {
                     $errorMessage = "You have already voted in this election.";
                 } else {
-                    $postsStmt = $conn->prepare("SELECT id, postname FROM election_posts WHERE election_id = ? ORDER BY postname");
-                    $postsStmt->execute([$electionId]);
-                    $posts = $postsStmt->fetchAll(PDO::FETCH_ASSOC);
-
+                    $posts = $db->election_posts->distinct('postname', ['election_id' => $electionId]);
+                    
                     if (empty($posts)) {
                         $errorMessage = "No positions have been set up for this election yet.";
                     } else {
@@ -100,49 +91,41 @@ if ($electionId !== null) {
     }
 }
 
-// ============================================================
-// Handle Form Submission — with DB-level duplicate protection
-// ============================================================
 if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['submit']) && $showVoteForm) {
     $votes = $_POST;
     unset($votes['submit']);
 
-    $postsStmt = $conn->prepare("SELECT postname FROM election_posts WHERE election_id = ?");
-    $postsStmt->execute([$electionId]);
-    $posts = $postsStmt->fetchAll(PDO::FETCH_ASSOC);
+    $posts = $db->election_posts->distinct('postname', ['election_id' => $electionId]);
 
     $allPostsVoted = true;
     $missingPosts  = [];
 
-    foreach ($posts as $post) {
-        $postKey = strtolower(str_replace(' ', '_', $post['postname']));
+    foreach ($posts as $postName) {
+        $postKey = strtolower(str_replace(' ', '_', $postName));
         if (!isset($votes[$postKey]) || empty($votes[$postKey])) {
             $allPostsVoted = false;
-            $missingPosts[] = $post['postname'];
+            $missingPosts[] = $postName;
         }
     }
 
     if (!$allPostsVoted) {
         $errorMessage = "Please vote for all positions: " . implode(', ', $missingPosts);
     } else {
-        $conn->beginTransaction();
-
         try {
-            // Defense-in-depth: re-check just before insert
-            $recheck = $conn->prepare("SELECT 1 FROM votes WHERE user_id = ? AND election_id = ? LIMIT 1");
-            $recheck->execute([$userId, $electionId]);
-            if ($recheck->rowCount() > 0) {
+            $recheck = $db->votes->countDocuments([
+                'user_id' => $userId,
+                'election_id' => $electionId
+            ]);
+            
+            if ($recheck > 0) {
                 throw new DuplicateVoteException("You have already voted in this election.");
             }
 
             foreach ($votes as $postKey => $candidateId) {
-                // Verify this candidate is approved before accepting the vote
-                $candidateStmt = $conn->prepare("
-                    SELECT name FROM contesters
-                    WHERE id = ? AND status = 'approved'
-                ");
-                $candidateStmt->execute([$candidateId]);
-                $candidate = $candidateStmt->fetch(PDO::FETCH_ASSOC);
+                $candidate = $db->contesters->findOne([
+                    '_id' => new ObjectId($candidateId),
+                    'status' => 'approved'
+                ]);
 
                 if (!$candidate) {
                     throw new Exception("Invalid candidate selection — the candidate may not be approved.");
@@ -151,55 +134,42 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['submit']) && $showVot
                 $candidateName    = $candidate['name'];
                 $originalPostName = str_replace('_', ' ', $postKey);
 
-                $voteStmt = $conn->prepare("
-                    INSERT INTO votes (user_id, username, election_id, postname, candidate_name, voted_at)
-                    VALUES (?, ?, ?, ?, ?, NOW())
-                ");
-                $voteStmt->execute([$userId, $username, $electionId, $originalPostName, $candidateName]);
+                $db->votes->insertOne([
+                    'user_id' => $userId,
+                    'username' => $username,
+                    'election_id' => $electionId,
+                    'postname' => $originalPostName,
+                    'candidate_name' => $candidateName,
+                    'voted_at' => new UTCDateTime()
+                ]);
 
-                $updateStmt = $conn->prepare("UPDATE contesters SET votes = votes + 1 WHERE id = ?");
-                $updateStmt->execute([$candidateId]);
+                $db->contesters->updateOne(
+                    ['_id' => new ObjectId($candidateId)],
+                    ['$inc' => ['votes' => 1]]
+                );
             }
 
-            $conn->commit();
             $successMessage = "Vote submitted successfully. Thank you for voting.";
             $showVoteForm   = false;
 
         } catch (DuplicateVoteException $e) {
-            $conn->rollBack();
             $errorMessage = $e->getMessage();
             $showVoteForm = false;
-
-        } catch (PDOException $e) {
-            $conn->rollBack();
-
-            if ($e->getCode() === '23000') {
-                $errorMessage = "You have already voted in this election.";
-                $showVoteForm = false;
-            } else {
-                $errorMessage = "Error submitting your vote. Please try again.";
-                error_log("Vote PDO error: " . $e->getMessage());
-            }
-
         } catch (Exception $e) {
-            $conn->rollBack();
             $errorMessage = $e->getMessage() ?: "Error submitting your vote. Please try again.";
             error_log("Vote error: " . $e->getMessage());
         }
     }
 }
 
-function getCandidateImage($candidate, $conn) {
+function getCandidateImage($candidate, $db) {
     if (!empty($candidate['user_id'])) {
         try {
-            $stmt = $conn->prepare("SELECT profile_photo FROM users WHERE id = ?");
-            $stmt->execute([$candidate['user_id']]);
-            $userRow = $stmt->fetch(PDO::FETCH_ASSOC);
-
-            if ($userRow && !empty($userRow['profile_photo']) && preg_match('#^https?://#i', $userRow['profile_photo'])) {
-                return $userRow['profile_photo'];
+            $user = $db->users->findOne(['_id' => new ObjectId((string)$candidate['user_id'])]);
+            if ($user && !empty($user['profile_photo']) && preg_match('#^https?://#i', $user['profile_photo'])) {
+                return $user['profile_photo'];
             }
-        } catch (PDOException $e) {
+        } catch (Exception $e) {
             error_log("Candidate live-avatar lookup error: " . $e->getMessage());
         }
     }
@@ -659,23 +629,17 @@ function getCandidateImage($candidate, $conn) {
     <?php if ($showVoteForm && $electionId && $election): ?>
         <form method="post" action="vote.php?election_id=<?php echo $electionId; ?>" id="voteForm">
             <?php
-            $postsStmt = $conn->prepare("SELECT id, postname FROM election_posts WHERE election_id = ? ORDER BY postname");
-            $postsStmt->execute([$electionId]);
-            $posts = $postsStmt->fetchAll(PDO::FETCH_ASSOC);
+            $posts = $db->election_posts->distinct('postname', ['election_id' => $electionId]);
+            sort($posts);
 
-            foreach ($posts as $post):
-                $postName = $post['postname'];
+            foreach ($posts as $postName):
                 $postKey = strtolower(str_replace(' ', '_', $postName));
 
-                // Only show APPROVED candidates
-                $candidateStmt = $conn->prepare("
-                    SELECT id, user_id, name, profile_photo
-                    FROM contesters
-                    WHERE postname = ? AND election_id = ? AND status = 'approved'
-                    ORDER BY name
-                ");
-                $candidateStmt->execute([$postName, $electionId]);
-                $candidates = $candidateStmt->fetchAll(PDO::FETCH_ASSOC);
+                $candidatesCursor = $db->contesters->find(
+                    ['postname' => $postName, 'election_id' => $electionId, 'status' => 'approved'],
+                    ['sort' => ['name' => 1]]
+                );
+                $candidates = iterator_to_array($candidatesCursor);
                 ?>
 
                 <div class="position-card">
@@ -697,13 +661,17 @@ function getCandidateImage($candidate, $conn) {
                             </div>
                         <?php else: ?>
                             <?php foreach ($candidates as $candidate): ?>
-                                <?php $imgSrc = getCandidateImage($candidate, $conn); ?>
-                                <div class="candidate-item" data-post="<?php echo $postKey; ?>" data-candidate-id="<?php echo $candidate['id']; ?>" onclick="selectCandidate('<?php echo $postKey; ?>', <?php echo $candidate['id']; ?>, this)">
+                                <?php 
+                                    $candidateArr = (array)$candidate;
+                                    $candidateId = (string)$candidateArr['_id'];
+                                    $imgSrc = getCandidateImage($candidateArr, $db); 
+                                ?>
+                                <div class="candidate-item" data-post="<?php echo $postKey; ?>" data-candidate-id="<?php echo $candidateId; ?>" onclick="selectCandidate('<?php echo $postKey; ?>', '<?php echo $candidateId; ?>', this)">
                                     <div class="selected-badge">
                                         <i class="fas fa-check"></i>
                                     </div>
-                                    <img class="candidate-image" src="<?php echo htmlspecialchars($imgSrc); ?>" alt="<?php echo htmlspecialchars($candidate['name']); ?>">
-                                    <div class="candidate-name"><?php echo htmlspecialchars($candidate['name']); ?></div>
+                                    <img class="candidate-image" src="<?php echo htmlspecialchars($imgSrc); ?>" alt="<?php echo htmlspecialchars($candidateArr['name']); ?>">
+                                    <div class="candidate-name"><?php echo htmlspecialchars($candidateArr['name']); ?></div>
                                     <div class="candidate-party">Candidate</div>
                                 </div>
                             <?php endforeach; ?>
