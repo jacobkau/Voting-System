@@ -34,7 +34,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
         $passwordHash = password_hash($password, PASSWORD_DEFAULT);
         $profilePhotoUrl = null;
 
-        if (!empty($profilePhoto['name']) && $profilePhoto['error'] === UPLOAD_ERR_OK) {
+        if (!empty($profilePhoto['name']) && $profilePhoto['error'] === UPLOAD_ERR_OK && false) {
             $allowedTypes = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
             $fileExt = strtolower(pathinfo($profilePhoto['name'], PATHINFO_EXTENSION));
 
