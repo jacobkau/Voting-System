@@ -19,10 +19,6 @@ if (!empty($_SERVER['HTTP_X_FORWARDED_PROTO'])
 
 // =====================================================================
 // 3. SESSION SAVE PATH
-//    Must run BEFORE session_start(). If a session is already active
-//    (a page called session_start() before including conn.php), we
-//    silently skip — PHP wouldn't allow the change anyway and would
-//    emit a warning that pollutes JSON responses.
 // =====================================================================
 $sessCandidates = [
     session_save_path(),
@@ -50,7 +46,6 @@ if ($chosenSessionPath === null) {
 }
 
 if ($chosenSessionPath !== null) {
-    // Only set the save path if no session has been opened yet
     if (session_status() === PHP_SESSION_NONE) {
         session_save_path($chosenSessionPath);
     }
@@ -109,7 +104,7 @@ if (php_sapi_name() !== 'cli'
 }
 
 // =====================================================================
-// 6. DATABASE CONNECTION
+// 6. DATABASE CONNECTION (MongoDB)
 // =====================================================================
 
 if (!function_exists('conn_fail')) {
@@ -130,43 +125,27 @@ if (!function_exists('conn_fail')) {
     }
 }
 
-$uri = getenv('AIVEN_DATABASE_URL');
+// Require the MongoDB PHP Library (installed via Composer)
+require_once __DIR__ . '/vendor/autoload.php';
+
+$uri = getenv('MONGO_URI');
 
 if (!$uri) {
-    conn_fail("AIVEN_DATABASE_URL is missing from the environment.");
+    conn_fail("MONGO_URI is missing from the environment.");
 }
-
-$fields = parse_url($uri);
-
-if (!$fields || !isset($fields["host"])) {
-    conn_fail("AIVEN_DATABASE_URL is malformed: " . substr($uri, 0, 30) . "...");
-}
-
-$dsn  = "mysql:host=" . $fields["host"];
-$dsn .= ";port=" . ($fields["port"] ?? '27643');
-$dsn .= ";dbname=defaultdb;charset=utf8mb4";
-
-$options = [
-    PDO::ATTR_ERRMODE                      => PDO::ERRMODE_EXCEPTION,
-    PDO::MYSQL_ATTR_SSL_CA                 => __DIR__ . '/ca.pem',
-    PDO::MYSQL_ATTR_SSL_VERIFY_SERVER_CERT => true,
-];
 
 try {
-    $user = $fields["user"] ?? 'avnadmin';
-    $pass = $fields["pass"] ?? '';
+    // Connect to MongoDB Atlas
+    $client = new MongoDB\Client($uri);
+    
+    // Select your database (MUST match the database name used in migrate.php)
+    $db = $client->voting_system_db; 
 
-    $db   = new PDO($dsn, $user, $pass, $options);
-    $conn = $db;
-
-    try {
-        $conn->exec("SET time_zone = '+03:00'");
-    } catch (PDOException $e) {
-        error_log("Could not set MySQL session timezone: " . $e->getMessage());
-    }
+    // NOTE: If you have older code that still uses $conn->prepare(), 
+    // it will break here. You must update your other files to use $db->collection_name->find() etc.
 
 } catch (Exception $e) {
-    conn_fail("DB connection failed: " . $e->getMessage());
+    conn_fail("MongoDB connection failed: " . $e->getMessage());
 }
 
 // =====================================================================
