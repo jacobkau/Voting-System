@@ -1,5 +1,13 @@
 <?php
+// 1. Set the session save path FIRST (before session_start)
+$sessionPath = sys_get_temp_dir();
+if (is_writable($sessionPath)) {
+    session_save_path($sessionPath);
+}
+
+// 2. THEN start the session
 session_start();
+
 ini_set('display_errors', 1);
 ini_set('display_startup_errors', 1);
 error_reporting(E_ALL);
@@ -10,6 +18,7 @@ require_once __DIR__ . '/cloudinary.php';
 use MongoDB\BSON\ObjectId;
 
 if (empty($_SESSION["username"])) {
+    error_log("PROFILE: Session username empty. Redirecting to login.");
     header("Location: login.php");
     exit();
 }
