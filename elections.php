@@ -9,6 +9,9 @@ error_reporting(E_ALL);
 require_once __DIR__ . '/conn.php';
 require_once __DIR__ . '/cloudinary.php';
 
+use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
+
 if (empty($_SESSION["username"])) {
     header("Location: login.php");
     exit();
@@ -18,38 +21,24 @@ $username = $_SESSION["username"];
 $message = "";
 $messageType = "";
 
-$userStmt = $conn->prepare("SELECT id FROM users WHERE username = ?");
-$userStmt->execute([$username]);
-$user = $userStmt->fetch(PDO::FETCH_ASSOC);
-$userId = $user ? (int)$user['id'] : 0;
+$user = $db->users->findOne(['username' => $username]);
+$userId = $user ? (string)$user['_id'] : '';
 
-// ─────────────────────────────────────────────────────────────
-// Handle "Request registration" submission
-// ─────────────────────────────────────────────────────────────
 if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['request_election_id'])) {
-    $requestElectionId = (int)$_POST['request_election_id'];
+    $requestElectionId = trim($_POST['request_election_id']);
 
-    $checkElection = $conn->prepare("
-        SELECT id, status, start_date, end_date, manual_status, manual_until
-        FROM elections
-        WHERE id = ?
-    ");
-    $checkElection->execute([$requestElectionId]);
-    $targetElection = $checkElection->fetch(PDO::FETCH_ASSOC);
-
-    $targetStatus = $targetElection ? effectiveElectionStatus($targetElection) : null;
+    $targetElection = $db->elections->findOne(['_id' => new ObjectId($requestElectionId)]);
+    $targetStatus = $targetElection ? effectiveElectionStatus((array)$targetElection) : null;
     $openForRegistration = $targetElection && in_array($targetStatus, ['active', 'upcoming'], true);
 
     if (!$openForRegistration) {
         $message = "That election is not open for registration.";
         $messageType = "error";
     } else {
-        $checkExisting = $conn->prepare("
-            SELECT status FROM election_registration_requests
-            WHERE user_id = ? AND election_id = ?
-        ");
-        $checkExisting->execute([$userId, $requestElectionId]);
-        $existing = $checkExisting->fetch(PDO::FETCH_ASSOC);
+        $existing = $db->election_registration_requests->findOne([
+            'user_id' => $userId,
+            'election_id' => $requestElectionId
+        ]);
 
         if ($existing) {
             if ($existing['status'] === 'pending') {
@@ -59,39 +48,46 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['request_election_id']
                 $message = "You are already approved for this election.";
                 $messageType = "info";
             } else {
-                // Previously rejected — allow re-request by resetting to pending
-                $conn->prepare("
-                    UPDATE election_registration_requests
-                    SET status = 'pending', requested_at = NOW(),
-                        reviewed_at = NULL, reviewed_by = NULL, rejection_reason = NULL
-                    WHERE user_id = ? AND election_id = ?
-                ")->execute([$userId, $requestElectionId]);
+                $db->election_registration_requests->updateOne(
+                    ['_id' => $existing['_id']],
+                    ['$set' => [
+                        'status' => 'pending',
+                        'requested_at' => new UTCDateTime(),
+                        'reviewed_at' => null,
+                        'reviewed_by' => null,
+                        'rejection_reason' => null
+                    ]]
+                );
 
-                $conn->prepare("
-                    INSERT INTO event_log (username, event_type, event_description)
-                    VALUES (?, 'Election Registration Request', ?)
-                ")->execute([$username, "Resubmitted registration for election ID $requestElectionId"]);
+                $db->event_log->insertOne([
+                    'username' => $username,
+                    'event_type' => 'Election Registration Request',
+                    'event_description' => "Resubmitted registration for election ID $requestElectionId",
+                    'date' => new UTCDateTime()
+                ]);
 
                 $message = "Your registration request has been resubmitted for review.";
                 $messageType = "success";
             }
         } else {
-            // New request
             try {
-                $conn->prepare("
-                    INSERT INTO election_registration_requests
-                    (user_id, election_id, status)
-                    VALUES (?, ?, 'pending')
-                ")->execute([$userId, $requestElectionId]);
+                $db->election_registration_requests->insertOne([
+                    'user_id' => $userId,
+                    'election_id' => $requestElectionId,
+                    'status' => 'pending',
+                    'requested_at' => new UTCDateTime()
+                ]);
 
-                $conn->prepare("
-                    INSERT INTO event_log (username, event_type, event_description)
-                    VALUES (?, 'Election Registration Request', ?)
-                ")->execute([$username, "Requested registration for election ID $requestElectionId"]);
+                $db->event_log->insertOne([
+                    'username' => $username,
+                    'event_type' => 'Election Registration Request',
+                    'event_description' => "Requested registration for election ID $requestElectionId",
+                    'date' => new UTCDateTime()
+                ]);
 
                 $message = "Your registration request has been submitted. Please wait for admin approval.";
                 $messageType = "success";
-            } catch (PDOException $e) {
+            } catch (Exception $e) {
                 error_log("Registration request error: " . $e->getMessage());
                 $message = "Could not submit your request. Please try again.";
                 $messageType = "error";
@@ -100,70 +96,95 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['request_election_id']
     }
 }
 
+try {
+    $electionsCursor = $db->elections->find([], ['sort' => ['start_date' => 1]]);
+    $elections = [];
+    
+    foreach ($electionsCursor as $e) {
+        $eArr = (array)$e;
+        $eId = (string)$eArr['_id'];
+        
+        $liveStatus = effectiveElectionStatus($eArr);
+        if (!in_array($liveStatus, ['active', 'upcoming'], true)) {
+            continue;
+        }
+        
+        $request = $db->election_registration_requests->findOne([
+            'election_id' => $eId,
+            'user_id' => $userId
+        ]);
+        
+        $approvedReg = $db->user_elections->findOne([
+            'election_id' => $eId,
+            'user_id' => $userId
+        ]);
+        
+        $regStatus = 'none';
+        $rejectionReason = null;
+        
+        if ($approvedReg) {
+            $regStatus = 'approved';
+        } elseif ($request) {
+            $regStatus = $request['status'] ?? 'none';
+            $rejectionReason = $request['rejection_reason'] ?? null;
+        }
+        
+        $eArr['request_status'] = $regStatus;
+        $eArr['rejection_reason'] = $rejectionReason;
+        $eArr['approved_registration_id'] = $approvedReg ? (string)$approvedReg['_id'] : null;
+        $eArr['id'] = $eId;
+        
+        $elections[] = $eArr;
+    }
+} catch (Exception $e) {
+    error_log("Elections fetch error: " . $e->getMessage());
+    $elections = [];
+}
 
-$electionsStmt = $conn->prepare("
-    SELECT
-        e.id, e.title, e.description, e.start_date, e.end_date,
-        e.status, e.manual_status, e.manual_until,
-        r.status AS request_status,
-        r.rejection_reason,
-        ue.id AS approved_registration_id
-    FROM elections e
-    LEFT JOIN election_registration_requests r
-        ON r.election_id = e.id AND r.user_id = ?
-    LEFT JOIN user_elections ue
-        ON ue.election_id = e.id AND ue.user_id = ?
-    ORDER BY e.start_date ASC
-");
-$electionsStmt->execute([$userId, $userId]);
-$allElections = $electionsStmt->fetchAll(PDO::FETCH_ASSOC);
-
-$elections = array_values(array_filter($allElections, function ($e) {
-    return in_array(effectiveElectionStatus($e), ['active', 'upcoming'], true);
-}));
-
-
-function fetchElectionPosts(PDO $conn, int $electionId): array {
+function fetchElectionPosts($db, string $electionId): array {
     try {
-        $stmt = $conn->prepare("
-            SELECT ep.postname,
-                   (SELECT COUNT(*) FROM contesters c
-                    WHERE c.election_id = ep.election_id
-                      AND c.postname = ep.postname
-                      AND c.status = 'approved') AS approved_count
-            FROM election_posts ep
-            WHERE ep.election_id = ?
-            ORDER BY ep.postname
-        ");
-        $stmt->execute([$electionId]);
-        $posts = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-        if (!empty($posts)) {
+        $posts = [];
+        $distinctPosts = $db->election_posts->distinct('postname', ['election_id' => $electionId]);
+        
+        if (!empty($distinctPosts)) {
+            sort($distinctPosts);
+            foreach ($distinctPosts as $postname) {
+                $approvedCount = $db->contesters->countDocuments([
+                    'election_id' => $electionId,
+                    'postname' => $postname,
+                    'status' => 'approved'
+                ]);
+                $posts[] = ['postname' => $postname, 'approved_count' => $approvedCount];
+            }
             return $posts;
         }
-
-        $stmt2 = $conn->prepare("
-            SELECT c.postname,
-                   COUNT(*) AS approved_count
-            FROM contesters c
-            WHERE c.election_id = ? AND c.status = 'approved'
-            GROUP BY c.postname
-            ORDER BY c.postname
-        ");
-        $stmt2->execute([$electionId]);
-        return $stmt2->fetchAll(PDO::FETCH_ASSOC);
-
-    } catch (PDOException $e) {
+        
+        $contesterPosts = $db->contesters->distinct('postname', [
+            'election_id' => $electionId, 
+            'status' => 'approved'
+        ]);
+        
+        if (!empty($contesterPosts)) {
+            sort($contesterPosts);
+            foreach ($contesterPosts as $postname) {
+                $approvedCount = $db->contesters->countDocuments([
+                    'election_id' => $electionId,
+                    'postname' => $postname,
+                    'status' => 'approved'
+                ]);
+                $posts[] = ['postname' => $postname, 'approved_count' => $approvedCount];
+            }
+        }
+        
+        return $posts;
+    } catch (Exception $e) {
         error_log("fetchElectionPosts error: " . $e->getMessage());
         return [];
     }
 }
 
-/**
- * Render the action button for a single election card.
- */
 function renderActionButton(array $election, string $regStatus): string {
-    $electionId = (int)$election['id'];
+    $electionId = $election['id'];
 
     if ($regStatus === 'approved') {
         return '<button class="btn-request approved" disabled>'
@@ -205,9 +226,6 @@ function renderActionButton(array $election, string $regStatus): string {
          . '</form>';
 }
 
-/**
- * Resolve the effective registration status for a single election row.
- */
 function resolveRegStatus(array $election): string {
     if (!empty($election['approved_registration_id'])) {
         return 'approved';
@@ -662,10 +680,10 @@ function resolveRegStatus(array $election): string {
             <?php foreach ($elections as $election): ?>
                 <?php
                     $regStatus  = resolveRegStatus($election);
-                    $liveStatus = effectiveElectionStatus($election);
-                    $posts      = fetchElectionPosts($conn, (int)$election['id']);
+                    $liveStatus = $election['live_status'];
+                    $posts      = fetchElectionPosts($db, $election['id']);
                 ?>
-                <div class="election-card" data-election-id="<?php echo (int)$election['id']; ?>">
+                <div class="election-card" data-election-id="<?php echo $election['id']; ?>">
                     <div class="election-card-header">
                         <h3><?php echo htmlspecialchars($election['title']); ?></h3>
                         <span class="status-pill status-<?php echo htmlspecialchars($liveStatus); ?>">
@@ -840,7 +858,7 @@ function togglePosts(button) {
     }
 
     document.querySelectorAll('.election-card').forEach(card => {
-        const id = parseInt(card.dataset.electionId, 10);
+        const id = card.dataset.electionId;
         const actions = card.querySelector('[data-role="actions"]');
         if (actions && id) {
             lastKnownStatus[id] = actions.dataset.status || 'none';
