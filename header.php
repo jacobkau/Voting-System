@@ -3,39 +3,33 @@ if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
-if (!isset($conn)) {
-    include __DIR__ . '/conn.php';
+if (!isset($db)) {
+    require_once __DIR__ . '/conn.php';
 }
-// Cloudinary helpers
 require_once __DIR__ . '/cloudinary.php';
 
-// Get user info for display
+use MongoDB\BSON\ObjectId;
+
 $userName = $_SESSION['username'] ?? 'Guest';
 $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] === true;
 
-// Resolve the user's avatar
 $headerAvatarUrl = defaultAvatarUrl();
 
 if ($isLoggedIn) {
     $resolvedAvatar = null;
 
-    // 1. DB lookup
-    if (!empty($_SESSION['user_id']) && isset($conn)) {
+    if (!empty($_SESSION['user_id']) && isset($db)) {
         try {
-            $avatarStmt = $conn->prepare("SELECT profile_photo FROM users WHERE id = ?");
-            $avatarStmt->execute([$_SESSION['user_id']]);
-            $avatarRow = $avatarStmt->fetch(PDO::FETCH_ASSOC);
-
-            if ($avatarRow && !empty($avatarRow['profile_photo']) && preg_match('#^https?://#i', $avatarRow['profile_photo'])) {
-                $resolvedAvatar = $avatarRow['profile_photo'];
+            $userObj = $db->users->findOne(['_id' => new ObjectId((string)$_SESSION['user_id'])]);
+            if ($userObj && !empty($userObj['profile_photo']) && preg_match('#^https?://#i', $userObj['profile_photo'])) {
+                $resolvedAvatar = $userObj['profile_photo'];
                 $_SESSION['profile_photo'] = $resolvedAvatar;
             }
-        } catch (PDOException $e) {
+        } catch (Exception $e) {
             error_log("Header avatar fetch error: " . $e->getMessage());
         }
     }
 
-    // 2. Session fallback
     if (empty($resolvedAvatar) && !empty($_SESSION['profile_photo'])) {
         $sessionPhoto = $_SESSION['profile_photo'];
         if (preg_match('#^https?://#i', $sessionPhoto)) {
@@ -48,16 +42,13 @@ if ($isLoggedIn) {
     }
 }
 
-// Logo URL from environment
 $logoUrl = getenv('SYSTEM_LOGO_URL');
 if (empty($logoUrl) || !preg_match('#^https?://#i', $logoUrl)) {
     $logoUrl = '';
 }
 
-// Determine current page filename for active link detection
 $currentPage = basename($_SERVER['PHP_SELF']);
 
-// Helper to output the active class
 function navActive($file, $currentPage) {
     return $file === $currentPage ? ' active' : '';
 }
@@ -96,58 +87,45 @@ function navActive($file, $currentPage) {
 
         body.light-theme .navbar .brand-name { color: #1f2937; }
         body.light-theme .navbar .brand-icon { color: #2c7a7b; }
-
         body.light-theme .navbar a { color: #4b5563; }
-
         body.light-theme .navbar a:hover {
             background-color: #f3f4f6;
             color: #2c7a7b;
         }
-
         body.light-theme .navbar a.active {
             background-color: #e6f4f4;
             color: #2c7a7b;
             font-weight: 600;
         }
-
         body.light-theme .nav-avatar { border-color: #2c7a7b; }
-
         body.light-theme .help-link {
             background: #f9fafb;
             border: 1px solid #e5e7eb;
             color: #4b5563;
         }
-
         body.light-theme .help-link:hover {
             background: #f3f4f6;
             color: #2c7a7b;
         }
-
         body.light-theme .logout-link {
             background: #fef2f2;
             border: 1px solid #fecaca;
             color: #b91c1c;
         }
-
         body.light-theme .logout-link:hover { background: #fee2e2; }
-
         body.light-theme .theme-toggle {
             background: #f3f4f6;
             color: #4b5563;
         }
-
         body.light-theme .theme-toggle:hover {
             background: #e5e7eb;
             color: #2c7a7b;
         }
-
         body.light-theme .user-info {
             background: #e6f4f4;
             color: #2c7a7b;
         }
-
         body.light-theme .user-info:hover { background: #d1ebeb; }
-
         body.light-theme .nav-divider { background: #e5e7eb; }
 
         body.dark-theme {
@@ -163,53 +141,40 @@ function navActive($file, $currentPage) {
 
         body.dark-theme .navbar .brand-name { color: #f3f4f6; }
         body.dark-theme .navbar .brand-icon { color: #2c7a7b; }
-
         body.dark-theme .navbar a { color: #cbd5e1; }
-
         body.dark-theme .navbar a:hover {
             background-color: rgba(255, 255, 255, 0.08);
             color: #ffffff;
         }
-
         body.dark-theme .navbar a.active {
             background-color: rgba(44, 122, 123, 0.3);
             color: #ffffff;
             font-weight: 600;
         }
-
         body.dark-theme .nav-avatar {
             border-color: rgba(255, 255, 255, 0.6);
         }
-
         body.dark-theme .help-link {
             background: rgba(255, 255, 255, 0.08);
             border: 1px solid rgba(255, 255, 255, 0.15);
         }
-
         body.dark-theme .help-link:hover { background: rgba(255, 255, 255, 0.15); }
-
         body.dark-theme .logout-link {
             background: rgba(220, 38, 38, 0.2);
             border: 1px solid rgba(220, 38, 38, 0.3);
             color: #fecaca;
         }
-
         body.dark-theme .logout-link:hover { background: rgba(220, 38, 38, 0.35); }
-
         body.dark-theme .theme-toggle {
             background: rgba(255, 255, 255, 0.1);
             color: #f3f4f6;
         }
-
         body.dark-theme .theme-toggle:hover { background: rgba(255, 255, 255, 0.2); }
-
         body.dark-theme .user-info {
             background: rgba(255, 255, 255, 0.1);
             color: #f3f4f6;
         }
-
         body.dark-theme .user-info:hover { background: rgba(255, 255, 255, 0.18); }
-
         body.dark-theme .nav-divider { background: rgba(255, 255, 255, 0.1); }
 
         .navbar {
@@ -328,7 +293,6 @@ function navActive($file, $currentPage) {
 
         @media (max-width: 768px) {
             body { padding-top: 130px; }
-
             .navbar {
                 grid-template-columns: 1fr;
                 justify-items: center;
@@ -336,33 +300,27 @@ function navActive($file, $currentPage) {
                 gap: 10px;
                 padding: 12px 16px;
             }
-
             .navbar .brand-name { display: inline; font-size: 1rem; }
             .navbar .brand { justify-content: center; }
-
             .navbar .nav-center {
                 width: 100%;
                 justify-content: center;
                 gap: 4px;
                 flex-wrap: wrap;
             }
-
             .navbar .nav-right {
                 width: 100%;
                 justify-content: center;
                 flex-wrap: wrap;
                 gap: 8px;
             }
-
             .nav-divider { display: none; }
         }
 
         @media (max-width: 600px) {
             body { padding-top: 150px; }
-
             .navbar .nav-center a { padding: 6px 9px; font-size: 11px; }
             .navbar .nav-center a i { font-size: 12px; }
-
             .navbar .theme-toggle span { display: none; }
             .navbar .logout-link span { display: none; }
             .navbar .user-info span { display: inline; font-size: 12px; }
@@ -435,14 +393,11 @@ function navActive($file, $currentPage) {
                         <img src="<?php echo htmlspecialchars($headerAvatarUrl); ?>" alt="Avatar" class="nav-avatar">
                         <span><?php echo htmlspecialchars($userName); ?></span>
                     </a>
-
                     <span class="nav-divider"></span>
-
                     <button id="themeToggle" class="theme-toggle" type="button">
                         <i class="fas fa-moon"></i>
                         <span>Dark</span>
                     </button>
-
                     <a href="logout.php" class="logout-link">
                         <i class="fas fa-sign-out-alt"></i> <span>Logout</span>
                     </a>
@@ -451,7 +406,6 @@ function navActive($file, $currentPage) {
                         <i class="fas fa-moon"></i>
                         <span>Dark</span>
                     </button>
-
                     <a href="login.php" class="<?php echo trim(navActive('login.php', $currentPage)); ?>" style="background-color: #2c7a7b; color: white;">
                         <i class="fas fa-sign-in-alt"></i> <span>Login</span>
                     </a>
