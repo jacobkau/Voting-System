@@ -2,8 +2,11 @@
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
-require_once __DIR__ . '/conn.php';
+require_once __DIR__ . '/../conn.php';
 require_once __DIR__ . '/../cloudinary.php';
+
+use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
 
 // Admin Authentication
 if (!isset($_SESSION['admin_id'])) {
@@ -11,7 +14,7 @@ if (!isset($_SESSION['admin_id'])) {
     exit();
 }
 
-$adminId = (int)$_SESSION['admin_id'];
+$adminId = (string)$_SESSION['admin_id'];
 $message = "";
 $messageType = "";
 
@@ -97,17 +100,14 @@ function sendCandidateDecisionEmail(string $email, string $userName, string $ele
 // ────────────────────────────────────────────────────────────
 // Live avatar lookup
 // ────────────────────────────────────────────────────────────
-function getCandidateAvatar($candidate, $conn) {
+function getCandidateAvatar($candidate, $db) {
     if (!empty($candidate['user_id'])) {
         try {
-            $stmt = $conn->prepare("SELECT profile_photo FROM users WHERE id = ?");
-            $stmt->execute([$candidate['user_id']]);
-            $userRow = $stmt->fetch(PDO::FETCH_ASSOC);
-
-            if ($userRow && !empty($userRow['profile_photo']) && preg_match('#^https?://#i', $userRow['profile_photo'])) {
-                return $userRow['profile_photo'];
+            $user = $db->users->findOne(['_id' => new ObjectId((string)$candidate['user_id'])]);
+            if ($user && !empty($user['profile_photo']) && preg_match('#^https?://#i', $user['profile_photo'])) {
+                return $user['profile_photo'];
             }
-        } catch (PDOException $e) {
+        } catch (Exception $e) {
             error_log("Candidate live-avatar lookup error: " . $e->getMessage());
         }
     }
@@ -119,26 +119,31 @@ function getCandidateAvatar($candidate, $conn) {
     return defaultAvatarUrl();
 }
 
-function fetchUsersForElection($conn, $electionId) {
+function fetchUsersForElection($db, $electionId) {
     if (empty($electionId)) return [];
     $users = [];
     try {
-        $stmt = $conn->prepare("SELECT u.id, u.username FROM users u JOIN user_elections er ON u.id = er.user_id WHERE er.election_id = ?");
-        $stmt->execute([$electionId]);
-        $users = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $cursor = $db->user_elections->find(['election_id' => $electionId]);
+        foreach ($cursor as $ue) {
+            $user = $db->users->findOne(['_id' => new ObjectId((string)$ue['user_id'])]);
+            if ($user) {
+                $users[] = ['id' => (string)$user['_id'], 'username' => $user['username']];
+            }
+        }
     } catch (Exception $e) {
         error_log("Fetch users for election error: " . $e->getMessage());
     }
     return $users;
 }
 
-function fetchPositionsForElection($conn, $electionId) {
+function fetchPositionsForElection($db, $electionId) {
     if (empty($electionId)) return [];
     $positions = [];
     try {
-        $stmt = $conn->prepare("SELECT postname FROM election_posts WHERE election_id = ?");
-        $stmt->execute([$electionId]);
-        $positions = $stmt->fetchAll(PDO::FETCH_ASSOC);
+        $cursor = $db->election_posts->find(['election_id' => $electionId]);
+        foreach ($cursor as $p) {
+            $positions[] = ['postname' => $p['postname']];
+        }
     } catch (Exception $e) {
         error_log("Fetch positions for election error: " . $e->getMessage());
     }
@@ -149,110 +154,131 @@ function fetchPositionsForElection($conn, $electionId) {
 // Handle approve / reject / unapprove
 // ────────────────────────────────────────────────────────────
 if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['candidate_id'], $_POST['decision'])) {
-    $candidateId = (int)$_POST['candidate_id'];
+    $candidateId = trim($_POST['candidate_id']);
     $decision    = $_POST['decision'];
     $reason      = trim($_POST['reason'] ?? '');
 
     $returnStatus     = $_POST['return_status'] ?? 'pending';
-    $returnElectionId = isset($_POST['return_election_id']) ? (int)$_POST['return_election_id'] : 0;
+    $returnElectionId = isset($_POST['return_election_id']) ? trim($_POST['return_election_id']) : '';
 
-    if (!in_array($decision, ['approve', 'reject', 'unapprove'], true)) {
+    if (!in_array($decision, ['approve', 'reject', 'unapprove', 'delete'], true)) {
         $message = "Invalid decision.";
         $messageType = "error";
     } else {
         try {
-            $conn->beginTransaction();
-
-            $cStmt = $conn->prepare("
-                SELECT c.id, c.user_id, c.election_id, c.postname, c.votes,
-                       u.username, u.name AS full_name, u.email,
-                       e.title AS election_title
-                FROM contesters c
-                JOIN users u ON c.user_id = u.id
-                JOIN elections e ON c.election_id = e.id
-                WHERE c.id = ?
-            ");
-            $cStmt->execute([$candidateId]);
-            $candidate = $cStmt->fetch(PDO::FETCH_ASSOC);
-
+            $objectId = new ObjectId($candidateId);
+            
+            // Fetch the candidate
+            $candidate = $db->contesters->findOne(['_id' => $objectId]);
             if (!$candidate) {
                 throw new Exception("Candidate not found.");
             }
 
-            if ($decision === 'approve') {
-                $conn->prepare("
-                    UPDATE contesters
-                    SET status = 'approved', reviewed_at = NOW(), reviewed_by = ?, rejection_reason = NULL
-                    WHERE id = ?
-                ")->execute([$adminId, $candidateId]);
+            // Fetch related User and Election for the email
+            $user = $db->users->findOne(['_id' => new ObjectId((string)$candidate['user_id'])]);
+            $election = $db->elections->findOne(['_id' => new ObjectId((string)$candidate['election_id'])]);
 
-                $logDesc = "Approved candidacy: {$candidate['username']} for '{$candidate['postname']}' in '{$candidate['election_title']}'";
-                $message = "Approved candidacy for {$candidate['username']}.";
+            $username = $user['username'] ?? 'Unknown';
+            $full_name = $user['name'] ?? '';
+            $email = $user['email'] ?? '';
+            $election_title = $election['title'] ?? 'Unknown Election';
+            $postname = $candidate['postname'] ?? 'Unknown Position';
+
+            if ($decision === 'approve') {
+                $db->contesters->updateOne(
+                    ['_id' => $objectId],
+                    ['$set' => [
+                        'status' => 'approved', 
+                        'reviewed_at' => new UTCDateTime(), 
+                        'reviewed_by' => $adminId, 
+                        'rejection_reason' => null
+                    ]]
+                );
+                $logDesc = "Approved candidacy: {$username} for '{$postname}' in '{$election_title}'";
+                $message = "Approved candidacy for {$username}.";
 
             } elseif ($decision === 'reject') {
-                $conn->prepare("
-                    UPDATE contesters
-                    SET status = 'rejected', reviewed_at = NOW(), reviewed_by = ?, rejection_reason = ?
-                    WHERE id = ?
-                ")->execute([$adminId, $reason ?: null, $candidateId]);
+                $db->contesters->updateOne(
+                    ['_id' => $objectId],
+                    ['$set' => [
+                        'status' => 'rejected', 
+                        'reviewed_at' => new UTCDateTime(), 
+                        'reviewed_by' => $adminId, 
+                        'rejection_reason' => $reason ?: null
+                    ]]
+                );
+                $logDesc = "Rejected candidacy: {$username} for '{$postname}' in '{$election_title}'";
+                $message = "Rejected candidacy for {$username}.";
 
-                $logDesc = "Rejected candidacy: {$candidate['username']} for '{$candidate['postname']}' in '{$candidate['election_title']}'";
-                $message = "Rejected candidacy for {$candidate['username']}.";
-
-            } else { // unapprove
-                $voteCount = (int)$candidate['votes'];
+            } elseif ($decision === 'unapprove') {
+                $voteCount = (int)($candidate['votes'] ?? 0);
                 if ($voteCount > 0) {
                     throw new Exception("Cannot unapprove — this candidate already has {$voteCount} vote(s). Remove the votes first if you truly need to.");
                 }
 
-                $conn->prepare("
-                    UPDATE contesters
-                    SET status = 'pending', reviewed_at = NULL, reviewed_by = NULL, rejection_reason = NULL
-                    WHERE id = ?
-                ")->execute([$candidateId]);
+                $db->contesters->updateOne(
+                    ['_id' => $objectId],
+                    ['$set' => [
+                        'status' => 'pending', 
+                        'reviewed_at' => null, 
+                        'reviewed_by' => null, 
+                        'rejection_reason' => null
+                    ]]
+                );
+                $logDesc = "Unapproved candidacy: {$username} for '{$postname}' in '{$election_title}'";
+                $message = "Unapproved candidacy for {$username}. The application is back in the pending queue.";
+                
+            } else { // delete
+                $voteCount = (int)($candidate['votes'] ?? 0);
+                if ($voteCount > 0) {
+                    throw new Exception("Cannot delete — this candidate already has {$voteCount} vote(s).");
+                }
 
-                $logDesc = "Unapproved candidacy: {$candidate['username']} for '{$candidate['postname']}' in '{$candidate['election_title']}'";
-                $message = "Unapproved candidacy for {$candidate['username']}. The application is back in the pending queue.";
+                // Delete from Cloudinary
+                if (!empty($candidate['profile_photo'])) {
+                    $publicId = extractPublicIdFromUrl($candidate['profile_photo']);
+                    if ($publicId) {
+                        try {
+                            $upload = new \Cloudinary\Api\Upload\UploadApi();
+                            $upload->destroy($publicId);
+                        } catch (Exception $ce) {
+                            error_log("Cloudinary delete error: " . $ce->getMessage());
+                        }
+                    }
+                }
+
+                $db->contesters->deleteOne(['_id' => $objectId]);
+                $logDesc = "Deleted candidacy: {$username} for '{$postname}' in '{$election_title}'";
+                $message = "Deleted candidacy for {$username}.";
             }
 
-            $conn->prepare("
-                INSERT INTO event_log (username, event_type, event_description)
-                VALUES (?, 'Candidate Review', ?)
-            ")->execute([$_SESSION['username'] ?? 'admin', $logDesc]);
+            // Log the event
+            $db->event_log->insertOne([
+                'username' => $_SESSION['username'] ?? 'admin',
+                'event_type' => 'Candidate Review',
+                'event_description' => $logDesc,
+                'date' => new UTCDateTime()
+            ]);
 
-            $conn->commit();
             $messageType = "success";
 
-            $recipientName = !empty($candidate['full_name']) ? $candidate['full_name'] : $candidate['username'];
-
-            if ($decision === 'approve') {
+            // Send Email
+            $recipientName = !empty($full_name) ? $full_name : $username;
+            if ($decision === 'approve' || $decision === 'reject' || $decision === 'unapprove') {
                 $emailResult = sendCandidateDecisionEmail(
-                    $candidate['email'], $recipientName,
-                    $candidate['election_title'], $candidate['postname'],
-                    'approved', ''
+                    $email, $recipientName, $election_title, $postname,
+                    $decision === 'approve' ? 'approved' : ($decision === 'reject' ? 'rejected' : 'unapproved'), 
+                    $reason
                 );
-            } elseif ($decision === 'reject') {
-                $emailResult = sendCandidateDecisionEmail(
-                    $candidate['email'], $recipientName,
-                    $candidate['election_title'], $candidate['postname'],
-                    'rejected', $reason
-                );
-            } else {
-                $emailResult = sendCandidateDecisionEmail(
-                    $candidate['email'], $recipientName,
-                    $candidate['election_title'], $candidate['postname'],
-                    'unapproved', $reason
-                );
-            }
-
-            if ($emailResult['sent']) {
-                $message .= " Email notification sent.";
-            } else {
-                $message .= " (Email could not be sent — please notify manually.)";
+                
+                if ($emailResult['sent']) {
+                    $message .= " Email notification sent.";
+                } else {
+                    $message .= " (Email could not be sent — please notify manually.)";
+                }
             }
 
         } catch (Exception $e) {
-            if ($conn->inTransaction()) $conn->rollBack();
             error_log("Candidate decision error: " . $e->getMessage());
             $message = $e->getMessage() ?: "Could not process the request. Please try again.";
             $messageType = "error";
@@ -272,19 +298,14 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST['candidate_id'], $_POS
 // Fetch Elections — with derived status
 // ────────────────────────────────────────────────────────────
 try {
-    $electionsStmt = $conn->prepare("
-        SELECT id, title, status, start_date, end_date, manual_status, manual_until
-        FROM elections
-        ORDER BY id DESC
-    ");
-    $electionsStmt->execute();
-    $allElections = $electionsStmt->fetchAll(PDO::FETCH_ASSOC);
-
-    // Attach derived status
-    foreach ($allElections as &$e) {
-        $e['live_status'] = effectiveElectionStatus($e);
+    $cursor = $db->elections->find([], ['sort' => ['_id' => -1]]);
+    $allElections = [];
+    foreach ($cursor as $e) {
+        $eArr = (array)$e;
+        $eArr['id'] = (string)$eArr['_id']; // map ObjectId to id for the view
+        $eArr['live_status'] = effectiveElectionStatus($eArr);
+        $allElections[] = $eArr;
     }
-    unset($e);
 
     // Sort: active first, then upcoming, then completed
     usort($allElections, function ($a, $b) {
@@ -292,7 +313,7 @@ try {
         $oa = $order[$a['live_status']] ?? 4;
         $ob = $order[$b['live_status']] ?? 4;
         if ($oa !== $ob) return $oa - $ob;
-        return $b['id'] - $a['id'];
+        return strcmp($b['id'], $a['id']); // descending sort for ObjectId
     });
 
     $elections = $allElections;
@@ -303,21 +324,21 @@ try {
     exit();
 }
 
-$selectedElectionId = isset($_GET['election_id']) ? intval($_GET['election_id']) : (isset($_POST['election_id']) ? intval($_POST['election_id']) : null);
+$selectedElectionId = isset($_GET['election_id']) ? trim($_GET['election_id']) : (isset($_POST['election_id']) ? trim($_POST['election_id']) : null);
 
 $usersForSelectedElection = [];
 $positionsForSelectedElection = [];
 if ($selectedElectionId) {
-    $usersForSelectedElection = fetchUsersForElection($conn, $selectedElectionId);
-    $positionsForSelectedElection = fetchPositionsForElection($conn, $selectedElectionId);
+    $usersForSelectedElection = fetchUsersForElection($db, $selectedElectionId);
+    $positionsForSelectedElection = fetchPositionsForElection($db, $selectedElectionId);
 }
 
 // ────────────────────────────────────────────────────────────
 // Handle Add Candidate
 // ────────────────────────────────────────────────────────────
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['action'] == "add_candidate") {
-    $userId = intval($_POST['name']);
-    $electionId = intval($_POST['election_id']);
+    $userId = trim($_POST['name']);
+    $electionId = trim($_POST['election_id']);
     $position = trim($_POST['position']);
     $bio = trim($_POST['bio']);
     $profilePhotoUrl = "";
@@ -330,31 +351,35 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
     }
 
     try {
-        $checkRegStmt = $conn->prepare("SELECT 1 FROM user_elections WHERE user_id = ? AND election_id = ?");
-        $checkRegStmt->execute([$userId, $electionId]);
-        if ($checkRegStmt->rowCount() === 0) {
+        $checkReg = $db->user_elections->countDocuments(['user_id' => $userId, 'election_id' => $electionId]);
+        if ($checkReg === 0) {
             throw new Exception("User is not registered for the selected election.");
         }
 
-        $checkPostStmt = $conn->prepare("SELECT 1 FROM election_posts WHERE postname = ? AND election_id = ?");
-        $checkPostStmt->execute([$position, $electionId]);
-        if ($checkPostStmt->rowCount() === 0) {
+        $checkPost = $db->election_posts->countDocuments(['postname' => $position, 'election_id' => $electionId]);
+        if ($checkPost === 0) {
             throw new Exception("Position not found for the selected election.");
         }
 
-        $checkCandidateStmt = $conn->prepare("SELECT 1 FROM contesters WHERE user_id = ? AND election_id = ? AND postname = ?");
-        $checkCandidateStmt->execute([$userId, $electionId, $position]);
-        if ($checkCandidateStmt->rowCount() > 0) {
+        $checkCandidate = $db->contesters->countDocuments(['user_id' => $userId, 'election_id' => $electionId, 'postname' => $position]);
+        if ($checkCandidate > 0) {
             throw new Exception("User is already a candidate for this position in this election.");
         }
 
-        $stmt = $conn->prepare("INSERT INTO contesters (user_id, election_id, postname, bio, profile_photo, status) VALUES (?, ?, ?, ?, ?, 'pending')");
-        if ($stmt->execute([$userId, $electionId, $position, $bio, $profilePhotoUrl])) {
-            echo "<p style='color:green;'>Candidate added successfully (pending approval).</p>";
-            echo "<script>setTimeout(function(){ window.location.href = window.location.pathname + '?election_id=' + $electionId; }, 1000);</script>";
-        } else {
-            throw new Exception("Failed to insert candidate.");
-        }
+        $db->contesters->insertOne([
+            'user_id' => $userId,
+            'election_id' => $electionId,
+            'postname' => $position,
+            'bio' => $bio,
+            'profile_photo' => $profilePhotoUrl,
+            'status' => 'pending',
+            'votes' => 0,
+            'created_at' => new UTCDateTime()
+        ]);
+
+        echo "<p style='color:green;'>Candidate added successfully (pending approval).</p>";
+        echo "<script>setTimeout(function(){ window.location.href = window.location.pathname + '?election_id=" . htmlspecialchars($electionId) . "'; }, 1000);</script>";
+        
     } catch (Exception $e) {
         error_log("Candidate insert error: " . $e->getMessage());
         echo "<p style='color:red;'>Error: " . $e->getMessage() . "</p>";
@@ -362,33 +387,28 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
 }
 
 // ────────────────────────────────────────────────────────────
-// Handle Delete
+// Handle AJAX Delete
 // ────────────────────────────────────────────────────────────
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['action'] === "delete_candidate") {
     header('Content-Type: application/json');
 
-    $candidateId = intval($_POST['delete_id']);
-    if ($candidateId <= 0) {
+    $candidateId = trim($_POST['delete_id']);
+    if (empty($candidateId)) {
         echo json_encode(["status" => "error", "message" => "Invalid ID"]);
         exit();
     }
 
     try {
-        $voteStmt = $conn->prepare("SELECT votes FROM contesters WHERE id = ?");
-        $voteStmt->execute([$candidateId]);
-        $row = $voteStmt->fetch(PDO::FETCH_ASSOC);
+        $objectId = new ObjectId($candidateId);
+        $candidate = $db->contesters->findOne(['_id' => $objectId]);
 
-        if ($row && (int)$row['votes'] > 0) {
+        if ($candidate && (int)($candidate['votes'] ?? 0) > 0) {
             echo json_encode([
                 "status" => "error",
-                "message" => "Cannot delete — this candidate already has " . (int)$row['votes'] . " vote(s)."
+                "message" => "Cannot delete — this candidate already has " . (int)$candidate['votes'] . " vote(s)."
             ]);
             exit();
         }
-
-        $stmt_select = $conn->prepare("SELECT profile_photo FROM contesters WHERE id = ?");
-        $stmt_select->execute([$candidateId]);
-        $candidate = $stmt_select->fetch(PDO::FETCH_ASSOC);
 
         if ($candidate && !empty($candidate['profile_photo'])) {
             $publicId = extractPublicIdFromUrl($candidate['profile_photo']);
@@ -402,9 +422,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
             }
         }
 
-        $stmt_delete = $conn->prepare("DELETE FROM contesters WHERE id = ?");
-        $stmt_delete->execute([$candidateId]);
-
+        $db->contesters->deleteOne(['_id' => $objectId]);
         echo json_encode(["status" => "success"]);
 
     } catch (Exception $e) {
@@ -422,32 +440,40 @@ if (!in_array($filterStatus, ['pending', 'approved', 'rejected', 'all'], true)) 
     $filterStatus = 'pending';
 }
 
-$filterElectionId = isset($_GET['election_id']) ? (int)$_GET['election_id'] : null;
+$filterElectionId = isset($_GET['election_id']) ? trim($_GET['election_id']) : null;
 
-$where = [];
-$params = [];
-
+$filterQuery = [];
 if ($filterElectionId) {
-    $where[] = "c.election_id = ?";
-    $params[] = $filterElectionId;
+    $filterQuery['election_id'] = $filterElectionId;
 }
 if ($filterStatus !== 'all') {
-    $where[] = "c.status = ?";
-    $params[] = $filterStatus;
+    $filterQuery['status'] = $filterStatus;
 }
-$whereSql = $where ? ('WHERE ' . implode(' AND ', $where)) : '';
 
 try {
-    $candidatesStmt = $conn->prepare("
-        SELECT c.*, e.title AS election_title, u.username, u.name AS full_name, u.email
-        FROM contesters c
-        JOIN elections e ON c.election_id = e.id
-        JOIN users u ON c.user_id = u.id
-        $whereSql
-        ORDER BY c.id DESC
-    ");
-    $candidatesStmt->execute($params);
-    $candidates = $candidatesStmt->fetchAll(PDO::FETCH_ASSOC);
+    $cursor = $db->contesters->find($filterQuery, ['sort' => ['_id' => -1]]);
+    $candidates = [];
+    
+    foreach ($cursor as $c) {
+        $cArr = (array)$c;
+        $cArr['id'] = (string)$cArr['_id'];
+        
+        // Fetch related data
+        $u = $db->users->findOne(['_id' => new ObjectId((string)$cArr['user_id'])]);
+        $e = $db->elections->findOne(['_id' => new ObjectId((string)$cArr['election_id'])]);
+        
+        $cArr['username'] = $u['username'] ?? 'Unknown';
+        $cArr['full_name'] = $u['name'] ?? '';
+        $cArr['email'] = $u['email'] ?? '';
+        $cArr['election_title'] = $e['title'] ?? 'Unknown Election';
+        
+        // Format reviewed_at date
+        if (isset($cArr['reviewed_at']) && $cArr['reviewed_at'] instanceof UTCDateTime) {
+            $cArr['reviewed_at'] = $cArr['reviewed_at']->toDateTime()->format('Y-m-d H:i:s');
+        }
+        
+        $candidates[] = $cArr;
+    }
 } catch (Exception $e) {
     error_log("Candidate fetch error: " . $e->getMessage());
     echo "Error fetching candidate data. Please try again.";
@@ -455,21 +481,20 @@ try {
 }
 
 // Counts for badges
-$countsStmt = $conn->query("
-    SELECT status, COUNT(*) AS c
-    FROM contesters
-    GROUP BY status
-");
 $counts = ['pending' => 0, 'approved' => 0, 'rejected' => 0];
-while ($row = $countsStmt->fetch(PDO::FETCH_ASSOC)) {
-    $counts[$row['status']] = (int)$row['c'];
+try {
+    $counts['pending'] = $db->contesters->countDocuments(['status' => 'pending']);
+    $counts['approved'] = $db->contesters->countDocuments(['status' => 'approved']);
+    $counts['rejected'] = $db->contesters->countDocuments(['status' => 'rejected']);
+} catch (Exception $e) {
+    error_log("Count error: " . $e->getMessage());
 }
 
 // Helper for tab URLs
-function candidateTabUrl(string $status, ?int $electionId): string {
+function candidateTabUrl(string $status, ?string $electionId): string {
     $url = '?page=candidates&status=' . urlencode($status);
     if ($electionId) {
-        $url .= '&election_id=' . (int)$electionId;
+        $url .= '&election_id=' . urlencode($electionId);
     }
     return $url;
 }
@@ -700,7 +725,7 @@ function candidateTabUrl(string $status, ?int $electionId): string {
                 <tbody id="candidate-list">
                     <?php foreach ($candidates as $candidate): ?>
                         <?php
-                            $imgSrc = getCandidateAvatar($candidate, $conn);
+                            $imgSrc = getCandidateAvatar($candidate, $db);
                             $candidateStatus = $candidate['status'] ?? 'approved';
                             $hasVotes = (int)$candidate['votes'] > 0;
 
@@ -714,7 +739,7 @@ function candidateTabUrl(string $status, ?int $electionId): string {
                             }
                         ?>
                         <tr id="candidate-<?php echo $candidate['id']; ?>">
-                            <td><?php echo $candidate['id']; ?></td>
+                            <td title="<?= htmlspecialchars($candidate['id']) ?>">...<?php echo htmlspecialchars(substr($candidate['id'], -6)); ?></td>
                             <td>
                                 <img src="<?php echo htmlspecialchars($imgSrc); ?>" alt="Profile Photo" class="profile-img">
                             </td>
@@ -751,7 +776,7 @@ function candidateTabUrl(string $status, ?int $electionId): string {
                                             <input type="hidden" name="candidate_id" value="<?= $candidate['id'] ?>">
                                             <input type="hidden" name="decision" value="approve">
                                             <input type="hidden" name="return_status" value="<?= htmlspecialchars($filterStatus) ?>">
-                                            <input type="hidden" name="return_election_id" value="<?= (int)$filterElectionId ?>">
+                                            <input type="hidden" name="return_election_id" value="<?= htmlspecialchars($filterElectionId) ?>">
                                             <button type="submit" class="btn-approve">
                                                 <i class="fas fa-check"></i> Approve
                                             </button>
@@ -762,7 +787,7 @@ function candidateTabUrl(string $status, ?int $electionId): string {
                                             <input type="hidden" name="decision" value="reject">
                                             <input type="hidden" name="reason" value="">
                                             <input type="hidden" name="return_status" value="<?= htmlspecialchars($filterStatus) ?>">
-                                            <input type="hidden" name="return_election_id" value="<?= (int)$filterElectionId ?>">
+                                            <input type="hidden" name="return_election_id" value="<?= htmlspecialchars($filterElectionId) ?>">
                                             <button type="submit" class="btn-reject">
                                                 <i class="fas fa-times"></i> Reject
                                             </button>
@@ -783,7 +808,7 @@ function candidateTabUrl(string $status, ?int $electionId): string {
                                                 <input type="hidden" name="decision" value="unapprove">
                                                 <input type="hidden" name="reason" value="">
                                                 <input type="hidden" name="return_status" value="<?= htmlspecialchars($filterStatus) ?>">
-                                                <input type="hidden" name="return_election_id" value="<?= (int)$filterElectionId ?>">
+                                                <input type="hidden" name="return_election_id" value="<?= htmlspecialchars($filterElectionId) ?>">
                                                 <button type="submit" class="btn-unapprove">
                                                     <i class="fas fa-undo"></i> Unapprove
                                                 </button>
@@ -794,6 +819,8 @@ function candidateTabUrl(string $status, ?int $electionId): string {
                                               onsubmit="return confirm('Permanently delete this candidate? This cannot be undone.');">
                                             <input type="hidden" name="candidate_id" value="<?= $candidate['id'] ?>">
                                             <input type="hidden" name="decision" value="delete">
+                                            <input type="hidden" name="return_status" value="<?= htmlspecialchars($filterStatus) ?>">
+                                            <input type="hidden" name="return_election_id" value="<?= htmlspecialchars($filterElectionId) ?>">
                                             <button type="submit" class="delete-btn">
                                                 <i class="fas fa-trash"></i> Delete
                                             </button>
