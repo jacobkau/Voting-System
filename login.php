@@ -1,20 +1,35 @@
 <?php
 session_start();
+
+// Force a writable session path on Render (fixes silent session failures)
+if (session_status() === PHP_SESSION_ACTIVE) {
+    $sessionPath = sys_get_temp_dir();
+    if (is_writable($sessionPath)) {
+        session_save_path($sessionPath);
+    }
+}
+
 require_once __DIR__ . '/conn.php';
 
 $error = "";
 
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($_POST['password'])) {
     $username = trim($_POST['username']);
-    $password = trim($_POST['password']);
+    $password = $_POST['password']; // DO NOT trim passwords (spaces may be intentional)
 
     try {
+        error_log("LOGIN: Looking for user '{$username}'");
         $user = $db->users->findOne(['username' => $username]);
         
         if ($user) {
+            error_log("LOGIN: User found. Verifying password...");
             if (password_verify($password, $user['password'])) {
-                session_regenerate_id(true);
-
+                error_log("LOGIN: Password verified. Regenerating session ID...");
+                
+                // Use false to prevent deleting the old session file immediately on Render
+                session_regenerate_id(false); 
+                
+                error_log("LOGIN: Setting session variables...");
                 $_SESSION['user_id'] = (string)$user['_id'];
                 $_SESSION['username'] = $user['username'];
                 $_SESSION['full_name'] = $user['name'] ?? '';
@@ -28,16 +43,19 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($
                 
                 $_SESSION['user_logged_in'] = true;
 
+                error_log("LOGIN: Redirecting to profile.php...");
                 header("Location: profile.php");
                 exit();
             } else {
+                error_log("LOGIN: Password verification FAILED.");
                 $error = "Invalid password. Please try again.";
             }
         } else {
+            error_log("LOGIN: User NOT found in MongoDB.");
             $error = "Username not found. Please check your username or <a href='register.php'>register here</a>.";
         }
     } catch (Exception $e) {
-        error_log("Login error: " . $e->getMessage());
+        error_log("LOGIN EXCEPTION: " . $e->getMessage());
         $error = "An error occurred during login. Please try again later.";
     }
 }
