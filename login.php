@@ -1,13 +1,10 @@
 <?php
-session_start();
-
-// Force a writable session path on Render (fixes silent session failures)
-if (session_status() === PHP_SESSION_ACTIVE) {
-    $sessionPath = sys_get_temp_dir();
-    if (is_writable($sessionPath)) {
-        session_save_path($sessionPath);
-    }
+$sessionPath = sys_get_temp_dir();
+if (is_writable($sessionPath)) {
+    session_save_path($sessionPath);
 }
+
+session_start();
 
 require_once __DIR__ . '/conn.php';
 
@@ -15,7 +12,7 @@ $error = "";
 
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($_POST['password'])) {
     $username = trim($_POST['username']);
-    $password = $_POST['password']; // DO NOT trim passwords (spaces may be intentional)
+    $password = $_POST['password'];
 
     try {
         error_log("LOGIN: Looking for user '{$username}'");
@@ -26,7 +23,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['username']) && isset($
             if (password_verify($password, $user['password'])) {
                 error_log("LOGIN: Password verified. Regenerating session ID...");
                 
-                // Use false to prevent deleting the old session file immediately on Render
                 session_regenerate_id(false); 
                 
                 error_log("LOGIN: Setting session variables...");
