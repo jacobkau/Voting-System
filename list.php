@@ -1,31 +1,44 @@
 <?php
-// Turn off error reporting for warnings, we only want the output
 error_reporting(0);
-
-// Include your existing connection file
 require 'conn.php';
 
-// Check if $conn exists (assuming your conn.php uses $conn or $mysqli)
-// If your conn.php uses a different variable name, change it below.
 if (!isset($conn) && isset($mysqli)) {
     $conn = $mysqli;
 }
 
-echo "<h1>Tables in Aiven Database</h1>";
+echo "<h1>Databases and Tables</h1>";
 
-// Run the SHOW TABLES query
-$result = $conn->query("SHOW TABLES");
+// Get all databases
+$dbs = $conn->query("SHOW DATABASES");
 
-if (!$result) {
-    die("Error fetching tables: " . $conn->error);
+if (!$dbs) {
+    die("Error: " . $conn->error);
 }
 
-echo "<ul>";
-while ($row = $result->fetch_array()) {
-    // The table name will be the first element in the array
-    echo "<li><strong>" . htmlspecialchars($row[0]) . "</strong></li>";
-}
-echo "</ul>";
+while ($db_row = $dbs->fetch_array()) {
+    $db_name = $db_row[0];
+    
+    // Skip system databases
+    if (in_array($db_name, ['information_schema', 'mysql', 'performance_schema', 'sys'])) {
+        continue;
+    }
 
-echo "<p>Copy the exact spelling of these tables and put them in your <code>migrate.php</code> <code>\$tables</code> array.</p>";
+    echo "<h2>Database: <strong style='color:blue;'>$db_name</strong></h2>";
+    
+    // Select this database
+    $conn->select_db($db_name);
+    
+    // Show tables in this database
+    $tables = $conn->query("SHOW TABLES");
+    
+    if ($tables && $tables->num_rows > 0) {
+        echo "<ul>";
+        while ($table_row = $tables->fetch_array()) {
+            echo "<li>" . htmlspecialchars($table_row[0]) . "</li>";
+        }
+        echo "</ul>";
+    } else {
+        echo "<p><em>No tables in this database.</em></p>";
+    }
+}
 ?>
