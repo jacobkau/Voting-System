@@ -9,46 +9,49 @@ error_reporting(E_ALL);
 require_once __DIR__ . '/conn.php';
 require_once __DIR__ . '/cloudinary.php';
 
+use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
+
 if (empty($_SESSION["username"])) {
     header("Location: login.php");
     exit();
 }
 
-// ────────────────────────────────────────────────────────────
-// Fetch users
-// ────────────────────────────────────────────────────────────
-$sql = "SELECT id, username, name AS full_name, email, profile_photo, date AS created_at
-        FROM users
-        ORDER BY id";
-$stmt = $conn->prepare($sql);
-$stmt->execute();
-$users = $stmt->fetchAll(PDO::FETCH_ASSOC);
+try {
+    $usersCursor = $db->users->find([], ['sort' => ['_id' => 1]]);
+    $users = [];
+    foreach ($usersCursor as $u) {
+        $uArr = (array)$u;
+        $uArr['id'] = (string)$uArr['_id'];
+        $uArr['full_name'] = $uArr['name'] ?? 'N/A';
+        $uArr['created_at'] = isset($uArr['date']) && $uArr['date'] instanceof UTCDateTime 
+            ? $uArr['date']->toDateTime()->format('Y-m-d H:i:s') 
+            : (isset($uArr['date']) ? $uArr['date'] : null);
+        $users[] = $uArr;
+    }
+} catch (Exception $e) {
+    error_log("Error fetching users: " . $e->getMessage());
+    $users = [];
+}
 
-// ────────────────────────────────────────────────────────────
-// Fetch ALL user-election registrations in one query (avoids N+1)
-// Include the election date/override columns so we can derive status
-// ────────────────────────────────────────────────────────────
 $userElections = [];
 try {
-    $ueStmt = $conn->prepare("
-        SELECT ue.user_id,
-               e.id    AS election_id,
-               e.title,
-               e.status,
-               e.start_date,
-               e.end_date,
-               e.manual_status,
-               e.manual_until
-        FROM user_elections ue
-        JOIN elections e ON e.id = ue.election_id
-        ORDER BY e.start_date DESC
-    ");
-    $ueStmt->execute();
-    foreach ($ueStmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-        $row['live_status'] = effectiveElectionStatus($row);
-        $userElections[$row['user_id']][] = $row;
+    $ueCursor = $db->user_elections->find([], ['sort' => ['_id' => 1]]);
+    foreach ($ueCursor as $ue) {
+        $ueArr = (array)$ue;
+        $userId = (string)$ueArr['user_id'];
+        $electionId = (string)$ueArr['election_id'];
+        
+        $e = $db->elections->findOne(['_id' => new ObjectId($electionId)]);
+        if ($e) {
+            $eArr = (array)$e;
+            $eArr['id'] = $electionId;
+            $eArr['live_status'] = effectiveElectionStatus($eArr);
+            
+            $userElections[$userId][] = $eArr;
+        }
     }
-} catch (PDOException $e) {
+} catch (Exception $e) {
     error_log("Error fetching user elections: " . $e->getMessage());
     $userElections = [];
 }
@@ -237,7 +240,7 @@ function getUserAvatar($user) {
                 <?php foreach ($users as $user): ?>
                     <?php $avatarUrl = getUserAvatar($user); ?>
                     <tr>
-                        <td data-label="ID"><?php echo htmlspecialchars($user['id']); ?></td>
+                        <td data-label="ID" title="<?php echo htmlspecialchars($user['id']); ?>">...<?php echo htmlspecialchars(substr($user['id'], -6)); ?></td>
                         <td data-label="Username"><?php echo htmlspecialchars($user['username']); ?></td>
                         <td data-label="Full Name"><?php echo htmlspecialchars($user['full_name'] ?? 'N/A'); ?></td>
                         <td data-label="Email"><?php echo htmlspecialchars($user['email']); ?></td>
