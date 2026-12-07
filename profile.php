@@ -4,12 +4,11 @@ ini_set('display_errors', 1);
 ini_set('display_startup_errors', 1);
 error_reporting(E_ALL);
 
-include("conn.php");
-
-// Cloudinary helpers 
+require_once __DIR__ . '/conn.php';
 require_once __DIR__ . '/cloudinary.php';
 
-// Redirect if not logged in
+use MongoDB\BSON\ObjectId;
+
 if (empty($_SESSION["username"])) {
     header("Location: login.php");
     exit();
@@ -19,34 +18,30 @@ $message = "";
 $messageType = "";
 $username = $_SESSION["username"];
 
-// Fetch user data using PDO
 try {
-    $stmt = $conn->prepare("SELECT * FROM users WHERE username = ?");
-    $stmt->execute([$username]);
+    $user = $db->users->findOne(['username' => $username]);
     
-    if ($stmt->rowCount() > 0) {
-        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    if ($user) {
+        $row = (array)$user;
+        $row['id'] = (string)$row['_id'];
     } else {
         throw new Exception("User not found.");
     }
-    $stmt->closeCursor();
 } catch (Exception $e) {
     error_log("Profile fetch error: " . $e->getMessage());
     $errorMessage = "Error fetching profile. Please try again.";
+    $row = [];
 }
 
-// Handle form submission
 if ($_SERVER["REQUEST_METHOD"] == "POST") {
     $name = trim($_POST['name']);
     $email = trim($_POST['email']);
     
-    // Password update (optional)
     $password = $row['password'];
     if (!empty($_POST['password'])) {
         $password = password_hash($_POST['password'], PASSWORD_DEFAULT);
     }
 
-    // Handle profile photo — Cloudinary only
     $profilePhotoUrl = $row['profile_photo'] ?? null;
     $oldPhotoUrlToDelete = null;
 
@@ -58,7 +53,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
             if ($_FILES['profile_photo']['size'] <= 2 * 1024 * 1024) {
                 $uploadedUrl = uploadToCloudinary($_FILES['profile_photo']['tmp_name'], 'voters');
                 if ($uploadedUrl) {
-                    // Mark the old image for deletion after successful DB update
                     if (!empty($row['profile_photo'])) {
                         $oldPhotoUrlToDelete = extractPublicIdFromUrl($row['profile_photo']);
                     }
@@ -77,19 +71,25 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
         }
     }
 
-    // Update user data (only if no upload error)
     if (empty($message)) {
         try {
-            $stmt_update = $conn->prepare("UPDATE users SET name = ?, email = ?, password = ?, profile_photo = ? WHERE username = ?");
-            
-            if ($stmt_update->execute([$name, $email, $password, $profilePhotoUrl, $username])) {
+            $updateResult = $db->users->updateOne(
+                ['username' => $username],
+                ['$set' => [
+                    'name' => $name,
+                    'email' => $email,
+                    'password' => $password,
+                    'profile_photo' => $profilePhotoUrl
+                ]]
+            );
+
+            if ($updateResult->getModifiedCount() > 0 || $updateResult->getMatchedCount() > 0) {
                 $message = "Profile updated successfully!";
                 $messageType = "success";
                 $_SESSION['full_name'] = $name;
                 $_SESSION['email'] = $email;
                 $_SESSION['profile_photo'] = $profilePhotoUrl;
 
-                // Delete old Cloudinary image (best-effort)
                 if ($oldPhotoUrlToDelete) {
                     try {
                         $upload = new \Cloudinary\Api\Upload\UploadApi();
@@ -99,10 +99,11 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
                     }
                 }
 
-                // Refresh local user data
-                $refreshStmt = $conn->prepare("SELECT * FROM users WHERE username = ?");
-                $refreshStmt->execute([$username]);
-                $row = $refreshStmt->fetch(PDO::FETCH_ASSOC);
+                $refreshedUser = $db->users->findOne(['username' => $username]);
+                if ($refreshedUser) {
+                    $row = (array)$refreshedUser;
+                    $row['id'] = (string)$row['_id'];
+                }
             } else {
                 throw new Exception("Update failed");
             }
@@ -233,7 +234,6 @@ function getProfileImage($row) {
         color: #6b7280;
     }
 
- 
     .profile-form input:-webkit-autofill,
     .profile-form input:-webkit-autofill:hover,
     .profile-form input:-webkit-autofill:focus {
@@ -415,7 +415,6 @@ document.addEventListener('DOMContentLoaded', function() {
     const fileInput = document.getElementById('profile_photo');
     const profilePreview = document.getElementById('profilePreview');
     
-    // Image preview
     if (fileInput) {
         fileInput.addEventListener('change', function(e) {
             const file = e.target.files[0];
@@ -429,7 +428,6 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
     
-    // Form submission with loading state
     if (form && submitBtn) {
         form.addEventListener('submit', function() {
             submitBtn.classList.add('loading');
@@ -437,7 +435,6 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
     
-    // Reset loading state if user navigates back
     window.addEventListener('pageshow', function() {
         if (submitBtn) {
             submitBtn.classList.remove('loading');
