@@ -11,18 +11,16 @@ if (empty($_SESSION["username"])) {
 }
 
 try {
-    $stmt = $conn->query("
-        SELECT e.id AS election_id,
-               (SELECT COUNT(*) FROM votes WHERE election_id = e.id) AS votes_count
-        FROM elections e
-    ");
-    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
+    $electionsCursor = $db->elections->find([], ['projection' => ['_id' => 1]]);
+    
     $out = [];
-    foreach ($rows as $r) {
+    foreach ($electionsCursor as $e) {
+        $eId = (string)$e['_id'];
+        $votesCount = $db->votes->countDocuments(['election_id' => $eId]);
+        
         $out[] = [
-            'election_id' => (int)$r['election_id'],
-            'votes_count' => (int)$r['votes_count'],
+            'election_id' => $eId,
+            'votes_count' => $votesCount,
         ];
     }
 
@@ -31,7 +29,7 @@ try {
         'timestamp' => time(),
         'elections' => $out,
     ]);
-} catch (PDOException $e) {
+} catch (Exception $e) {
     error_log("Summary API error: " . $e->getMessage());
     http_response_code(500);
     echo json_encode(['error' => 'Database error']);
