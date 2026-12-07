@@ -12,12 +12,9 @@ if (!isset($_SESSION['admin_id'])) {
 use MongoDB\BSON\UTCDateTime;
 use MongoDB\BSON\Regex;
 
-// ============================================================
-// CSV export — must run before any HTML output
-// ============================================================
+// CSV Export
 if (isset($_GET['export']) && $_GET['export'] === 'csv') {
     $filterQuery = buildActivityMongoFilters($_GET);
-
     try {
         $cursor = $db->event_log->find($filterQuery, ['sort' => ['date' => -1]]);
         
@@ -27,7 +24,7 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
         header('Expires: 0');
 
         $out = fopen('php://output', 'w');
-        fwrite($out, "\xEF\xBB\xBF"); // BOM for Excel
+        fwrite($out, "\xEF\xBB\xBF");
         fputcsv($out, ['ID', 'Username', 'Event Type', 'Description', 'Date (EAT)']);
         
         foreach ($cursor as $r) {
@@ -42,16 +39,12 @@ if (isset($_GET['export']) && $_GET['export'] === 'csv') {
         }
         fclose($out);
         exit;
-
     } catch (Exception $e) {
         error_log("Activity log CSV error: " . $e->getMessage());
         exit;
     }
 }
 
-// ============================================================
-// Handle "Clear old logs" action
-// ============================================================
 $actionMessage = "";
 $actionMessageType = "";
 
@@ -62,10 +55,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
 
         try {
             $cutoffDate = new UTCDateTime((time() - ($days * 86400)) * 1000);
-            
-            $deleteResult = $db->event_log->deleteMany([
-                'date' => ['$lt' => $cutoffDate]
-            ]);
+            $deleteResult = $db->event_log->deleteMany(['date' => ['$lt' => $cutoffDate]]);
             $deleted = $deleteResult->getDeletedCount();
 
             $db->event_log->insertOne([
@@ -85,12 +75,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
     }
 }
 
-// ============================================================
-// Helper: build MongoDB filter array from GET filters
-// ============================================================
 function buildActivityMongoFilters(array $q): array {
     $filter = [];
-
     if (!empty($q['search'])) {
         $regex = new Regex($q['search'], 'i');
         $filter['$or'] = [
@@ -99,31 +85,16 @@ function buildActivityMongoFilters(array $q): array {
             ['event_type' => $regex]
         ];
     }
-
-    if (!empty($q['event_type'])) {
-        $filter['event_type'] = $q['event_type'];
-    }
-
-    if (!empty($q['username'])) {
-        $filter['username'] = $q['username'];
-    }
-
+    if (!empty($q['event_type'])) $filter['event_type'] = $q['event_type'];
+    if (!empty($q['username'])) $filter['username'] = $q['username'];
     if (!empty($q['date_from']) || !empty($q['date_to'])) {
         $filter['date'] = [];
-        if (!empty($q['date_from'])) {
-            $filter['date']['$gte'] = new UTCDateTime(strtotime($q['date_from'] . ' 00:00:00') * 1000);
-        }
-        if (!empty($q['date_to'])) {
-            $filter['date']['$lte'] = new UTCDateTime(strtotime($q['date_to'] . ' 23:59:59') * 1000);
-        }
+        if (!empty($q['date_from'])) $filter['date']['$gte'] = new UTCDateTime(strtotime($q['date_from'] . ' 00:00:00') * 1000);
+        if (!empty($q['date_to'])) $filter['date']['$lte'] = new UTCDateTime(strtotime($q['date_to'] . ' 23:59:59') * 1000);
     }
-
     return $filter;
 }
 
-// ============================================================
-// Fetch filter inputs
-// ============================================================
 $filterSearch    = trim($_GET['search'] ?? '');
 $filterType      = trim($_GET['event_type'] ?? '');
 $filterUsername  = trim($_GET['username'] ?? '');
@@ -132,64 +103,33 @@ $filterDateTo    = trim($_GET['date_to'] ?? '');
 
 $allowedPerPage = [25, 50, 100, 200];
 $perPage = (int)($_GET['per_page'] ?? 50);
-if (!in_array($perPage, $allowedPerPage, true)) {
-    $perPage = 50;
-}
+if (!in_array($perPage, $allowedPerPage, true)) $perPage = 50;
 
 $page = max(1, (int)($_GET['p'] ?? 1));
 $mongoFilter = buildActivityMongoFilters($_GET);
 
-// ============================================================
-// Total count for pagination
-// ============================================================
 $totalRows = 0;
-try {
-    $totalRows = $db->event_log->countDocuments($mongoFilter);
-} catch (Exception $e) {
-    error_log("Activity log count error: " . $e->getMessage());
-}
+try { $totalRows = $db->event_log->countDocuments($mongoFilter); } catch (Exception $e) { error_log($e->getMessage()); }
 
 $totalPages = max(1, (int)ceil($totalRows / $perPage));
 if ($page > $totalPages) $page = $totalPages;
 $offset = ($page - 1) * $perPage;
 
-// ============================================================
-// Fetch the current page of logs
-// ============================================================
 $logs = [];
 try {
-    $cursor = $db->event_log->find(
-        $mongoFilter, 
-        [
-            'sort' => ['date' => -1, '_id' => -1],
-            'skip' => $offset,
-            'limit' => $perPage
-        ]
-    );
+    $cursor = $db->event_log->find($mongoFilter, ['sort' => ['date' => -1, '_id' => -1], 'skip' => $offset, 'limit' => $perPage]);
     $logs = iterator_to_array($cursor);
-} catch (Exception $e) {
-    error_log("Activity log fetch error: " . $e->getMessage());
-}
+} catch (Exception $e) { error_log($e->getMessage()); }
 
-// ============================================================
-// Summary stats
-// ============================================================
 $stats = ['total' => 0, 'unique_users' => 0, 'today' => 0, 'event_types' => 0];
 try {
     $stats['total'] = $db->event_log->countDocuments();
     $stats['unique_users'] = count($db->event_log->distinct('username', ['username' => ['$nin' => [null, '']]]));
-    
     $todayStart = new UTCDateTime(strtotime('today') * 1000);
     $stats['today'] = $db->event_log->countDocuments(['date' => ['$gte' => $todayStart]]);
-    
     $stats['event_types'] = count($db->event_log->distinct('event_type', ['event_type' => ['$nin' => [null, '']]]));
-} catch (Exception $e) {
-    error_log("Activity log stats error: " . $e->getMessage());
-}
+} catch (Exception $e) { error_log($e->getMessage()); }
 
-// ============================================================
-// Distinct event types + usernames for the filter dropdowns
-// ============================================================
 $eventTypes = [];
 $usernames = [];
 try {
@@ -198,25 +138,16 @@ try {
         ['$group' => ['_id' => '$event_type', 'cnt' => ['$sum' => 1]]],
         ['$sort' => ['_id' => 1]]
     ]);
-    foreach ($eventTypesCursor as $et) {
-        $eventTypes[] = ['event_type' => $et['_id'], 'cnt' => $et['cnt']];
-    }
+    foreach ($eventTypesCursor as $et) $eventTypes[] = ['event_type' => $et['_id'], 'cnt' => $et['cnt']];
 
     $usernamesCursor = $db->event_log->aggregate([
         ['$match' => ['username' => ['$nin' => [null, '']]]],
         ['$group' => ['_id' => '$username', 'cnt' => ['$sum' => 1]]],
         ['$sort' => ['_id' => 1]]
     ]);
-    foreach ($usernamesCursor as $u) {
-        $usernames[] = ['username' => $u['_id'], 'cnt' => $u['cnt']];
-    }
-} catch (Exception $e) {
-    error_log("Activity log filters error: " . $e->getMessage());
-}
+    foreach ($usernamesCursor as $u) $usernames[] = ['username' => $u['_id'], 'cnt' => $u['cnt']];
+} catch (Exception $e) { error_log($e->getMessage()); }
 
-// ============================================================
-// Helpers
-// ============================================================
 function eventIcon(string $type): array {
     $t = strtolower($type);
     if (strpos($t, 'login') !== false || strpos($t, 'auth') !== false) return ['fa-sign-in-alt', 'login'];
@@ -236,9 +167,7 @@ function eventIcon(string $type): array {
 
 function logUrl(array $overrides = []): string {
     $q = array_merge($_GET, $overrides);
-    foreach ($q as $k => $v) {
-        if ($v === '' || $v === null) unset($q[$k]);
-    }
+    foreach ($q as $k => $v) if ($v === '' || $v === null) unset($q[$k]);
     return '?' . http_build_query($q);
 }
 
@@ -246,191 +175,178 @@ $hasFilters = $filterSearch || $filterType || $filterUsername || $filterDateFrom
 ?>
 
 <style>
-/* ─────────────────────────────────────────────
-   Page wrapper
-   ───────────────────────────────────────────── */
-.al-wrap { max-width: 1300px; margin: 0 auto; }
-
-/* ─────────────────────────────────────────────
-   Header
-   ───────────────────────────────────────────── */
-.al-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; margin-bottom: 20px; }
-.al-header-left h1 { font-size: 22px; font-weight: 700; color: #1f2937; display: flex; align-items: center; gap: 10px; margin: 0 0 4px 0; }
-.al-header-left h1 i { color: #2c7a7b; }
-.al-header-left p { font-size: 13px; color: #6b7280; margin: 0; }
-.al-header-right { display: flex; gap: 8px; flex-wrap: wrap; }
-
-.al-btn { display: inline-flex; align-items: center; gap: 7px; padding: 9px 16px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; font-family: inherit; border: none; text-decoration: none; transition: all 0.2s ease; }
-.al-btn-primary { background: #2c7a7b; color: white; }
-.al-btn-primary:hover { background: #236162; transform: translateY(-1px); }
-.al-btn-secondary { background: #f3f4f6; color: #4b5563; }
-.al-btn-secondary:hover { background: #e5e7eb; }
-.al-btn-danger { background: #dc2626; color: white; }
-.al-btn-danger:hover { background: #b91c1c; transform: translateY(-1px); }
-
-/* ─────────────────────────────────────────────
-   Stats strip
-   ───────────────────────────────────────────── */
-.al-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }
-.al-stat { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px 18px; display: flex; align-items: center; gap: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
-.al-stat-icon { width: 44px; height: 44px; border-radius: 10px; background: #e6f4f4; color: #2c7a7b; display: flex; align-items: center; justify-content: center; font-size: 18px; flex-shrink: 0; }
-.al-stat-info { flex: 1; min-width: 0; }
-.al-stat-value { font-size: 22px; font-weight: 800; color: #1f2937; line-height: 1.2; }
-.al-stat-label { font-size: 11px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.4px; margin-top: 2px; }
-
-/* ─────────────────────────────────────────────
-   Filters card
-   ───────────────────────────────────────────── */
-.al-filters { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px 18px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }
-.al-filters-grid { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr 1fr auto; gap: 10px; align-items: end; }
-.al-field label { display: block; font-size: 11px; font-weight: 600; color: #4b5563; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 5px; }
-.al-field input, .al-field select { width: 100%; padding: 9px 12px; border: 1px solid #e5e7eb; border-radius: 8px; font-size: 13px; font-family: inherit; background: #ffffff; color: #1f2937; -webkit-text-fill-color: #1f2937; box-sizing: border-box; }
-.al-field input:focus, .al-field select:focus { outline: none; border-color: #2c7a7b; box-shadow: 0 0 0 3px rgba(44,122,123,0.12); }
-
-.al-filter-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; justify-content: space-between; align-items: center; }
-.al-active-filters { font-size: 12px; color: #6b7280; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-.al-chip { display: inline-flex; align-items: center; gap: 5px; background: #e6f4f4; color: #2c7a7b; padding: 3px 10px; border-radius: 20px; font-size: 11px; font-weight: 600; }
-
-/* ─────────────────────────────────────────────
-   Log table
-   ───────────────────────────────────────────── */
-.al-table-wrap { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
-.al-table { width: 100%; border-collapse: collapse; }
-.al-table thead th { background: #f9fafb; color: #6b7280; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; padding: 11px 14px; text-align: left; border-bottom: 1px solid #e5e7eb; white-space: nowrap; }
-.al-table tbody td { padding: 12px 14px; font-size: 13px; color: #374151; border-bottom: 1px solid #f3f4f6; vertical-align: top; }
-.al-table tbody tr:last-child td { border-bottom: none; }
-.al-table tbody tr:hover { background: #f9fafb; }
-
-.al-typ { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; font-size: 12px; padding: 4px 10px; border-radius: 20px; white-space: nowrap; }
-.al-typ i { font-size: 11px; }
-.al-typ-login { background: #dbeafe; color: #1e40af; }
-.al-typ-logout { background: #f3f4f6; color: #4b5563; }
-.al-typ-approve { background: #d1fae5; color: #065f46; }
-.al-typ-reject { background: #fee2e2; color: #991b1b; }
-.al-typ-candidate { background: #e6f4f4; color: #2c7a7b; }
-.al-typ-voter { background: #ede9fe; color: #5b21b6; }
-.al-typ-election { background: #cffafe; color: #0e7490; }
-.al-typ-post { background: #fef3c7; color: #92400e; }
-.al-typ-delete { background: #fee2e2; color: #991b1b; }
-.al-typ-reset { background: #fce7f3; color: #9d174d; }
-.al-typ-maintenance { background: #f3f4f6; color: #6b7280; }
-.al-typ-withdraw { background: #fef3c7; color: #92400e; }
-.al-typ-default { background: #f3f4f6; color: #4b5563; }
-
-.al-user { font-weight: 600; color: #1f2937; display: inline-flex; align-items: center; gap: 6px; }
-.al-user i { color: #9ca3af; font-size: 11px; }
-.al-desc { color: #4b5563; line-height: 1.5; max-width: 500px; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; cursor: pointer; }
-.al-desc:hover { color: #1f2937; }
-.al-date { font-size: 12px; color: #6b7280; white-space: nowrap; }
-.al-date strong { display: block; color: #374151; font-weight: 600; }
-
-.al-empty { padding: 60px 20px; text-align: center; color: #9ca3af; }
-.al-empty i { font-size: 48px; display: block; margin-bottom: 12px; color: #d1d5db; }
-
-/* ─────────────────────────────────────────────
-   Pagination
-   ───────────────────────────────────────────── */
-.al-pager { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 16px; padding: 12px 0; }
-.al-pager-info { font-size: 13px; color: #6b7280; }
-.al-pager-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.al-pager-btn { min-width: 36px; height: 36px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 8px; color: #4b5563; font-size: 13px; font-weight: 600; text-decoration: none; cursor: pointer; transition: all 0.2s; font-family: inherit; }
-.al-pager-btn:hover:not(.disabled):not(.active) { background: #f9fafb; border-color: #2c7a7b; color: #2c7a7b; }
-.al-pager-btn.active { background: #2c7a7b; color: white; border-color: #2c7a7b; }
-.al-pager-btn.disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; }
-.al-pager-ellipsis { padding: 0 4px; color: #9ca3af; font-size: 13px; }
-
-/* ─────────────────────────────────────────────
-   Toast / alerts
-   ───────────────────────────────────────────── */
-.al-msg { padding: 12px 18px; border-radius: 12px; margin-bottom: 16px; font-size: 13px; display: flex; align-items: center; gap: 10px; }
-.al-msg.success { background: #d1fae5; color: #065f46; border-left: 3px solid #10b981; }
-.al-msg.error { background: #fee2e2; color: #991b1b; border-left: 3px solid #dc2626; }
-
-/* ─────────────────────────────────────────────
-   Modal
-   ───────────────────────────────────────────── */
-.al-modal { display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.6); z-index: 1000; padding: 20px; overflow-y: auto; }
-.al-modal.open { display: flex; align-items: flex-start; justify-content: center; }
-.al-modal-content { background: #ffffff; border-radius: 14px; width: 100%; max-width: 600px; margin: 60px 0; box-shadow: 0 20px 60px rgba(0,0,0,0.3); overflow: hidden; animation: alSlide 0.25s ease; }
-@keyframes alSlide { from { transform: translateY(-24px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
-.al-modal-header { background: #2c7a7b; color: white; padding: 16px 22px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-.al-modal-header h4 { margin: 0; font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
-.al-modal-close { background: rgba(255,255,255,0.15); border: none; color: white; width: 28px; height: 28px; border-radius: 50%; cursor: pointer; font-size: 14px; display: inline-flex; align-items: center; justify-content: center; transition: background 0.15s; }
-.al-modal-close:hover { background: rgba(255,255,255,0.3); }
-.al-modal-body { padding: 22px; }
-
-.al-detail-row { display: flex; gap: 14px; padding: 10px 0; border-bottom: 1px solid #f3f4f6; font-size: 13px; }
-.al-detail-row:last-child { border-bottom: none; }
-.al-detail-row strong { color: #6b7280; font-weight: 600; min-width: 100px; flex-shrink: 0; }
-.al-detail-row span { color: #1f2937; word-break: break-word; }
-.al-detail-desc { background: #f9fafb; border-radius: 8px; padding: 12px 14px; font-size: 13px; color: #374151; line-height: 1.6; word-break: break-word; }
-
-/* ─────────────────────────────────────────────
-   Cleanup modal
-   ───────────────────────────────────────────── */
-.al-warning { background: #fef2f2; color: #991b1b; padding: 12px 14px; border-radius: 10px; font-size: 13px; line-height: 1.5; margin-bottom: 18px; border-left: 3px solid #dc2626; }
-.al-input-row { margin-bottom: 14px; }
-.al-input-row label { display: block; font-size: 12px; font-weight: 600; color: #374151; margin-bottom: 6px; }
-.al-input-row input { width: 100%; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 13px; font-family: inherit; box-sizing: border-box; }
-.al-input-row input:focus { outline: none; border-color: #dc2626; box-shadow: 0 0 0 3px rgba(220,38,38,0.15); }
-
-/* ─────────────────────────────────────────────
-   Dark theme support
-   ───────────────────────────────────────────── */
-body.dark-theme .al-header-left h1 { color: #f3f4f6; }
-body.dark-theme .al-header-left p { color: #9ca3af; }
-body.dark-theme .al-btn-secondary { background: #2d2d3d; color: #cbd5e1; }
-body.dark-theme .al-btn-secondary:hover { background: #3d3d4d; }
-body.dark-theme .al-stat, body.dark-theme .al-filters, body.dark-theme .al-table-wrap { background: #1e1e2e; border-color: #3d3d4d; }
-body.dark-theme .al-stat-value { color: #f3f4f6; }
-body.dark-theme .al-stat-label { color: #9ca3af; }
-body.dark-theme .al-stat-icon { background: rgba(44,122,123,0.2); }
-body.dark-theme .al-field label { color: #cbd5e1; }
-body.dark-theme .al-field input, body.dark-theme .al-field select { background: #2d2d3d; border-color: #3d3d4d; color: #f3f4f6; -webkit-text-fill-color: #f3f4f6; }
-body.dark-theme .al-field input:focus, body.dark-theme .al-field select:focus { border-color: #4fd1c5; }
-body.dark-theme .al-table thead th { background: #2d2d3d; color: #cbd5e1; border-bottom-color: #3d3d4d; }
-body.dark-theme .al-table tbody td { color: #e5e7eb; border-bottom-color: #2d2d3d; }
-body.dark-theme .al-table tbody tr:hover { background: #25253a; }
-body.dark-theme .al-user { color: #f3f4f6; }
-body.dark-theme .al-desc { color: #cbd5e1; }
-body.dark-theme .al-date strong { color: #e5e7eb; }
-body.dark-theme .al-chip { background: rgba(44,122,123,0.25); color: #a7f3d0; }
-body.dark-theme .al-pager-btn { background: #1e1e2e; border-color: #3d3d4d; color: #cbd5e1; }
-body.dark-theme .al-pager-btn:hover:not(.disabled):not(.active) { background: #2d2d3d; border-color: #4fd1c5; color: #4fd1c5; }
-body.dark-theme .al-pager-btn.active { background: #2c7a7b; color: white; border-color: #2c7a7b; }
-body.dark-theme .al-pager-info { color: #9ca3af; }
-body.dark-theme .al-msg.success { background: #064e3b; color: #a7f3d0; }
-body.dark-theme .al-msg.error { background: #7f1d1d; color: #fecaca; }
-body.dark-theme .al-empty { color: #9ca3af; }
-body.dark-theme .al-empty i { color: #4b5563; }
-body.dark-theme .al-modal-content { background: #1e1e2e; }
-body.dark-theme .al-modal-body { color: #e5e7eb; }
-body.dark-theme .al-detail-row { border-bottom-color: #3d3d4d; }
-body.dark-theme .al-detail-row strong { color: #9ca3af; }
-body.dark-theme .al-detail-row span { color: #f3f4f6; }
-body.dark-theme .al-detail-desc { background: #2d2d3d; color: #cbd5e1; }
-
-/* ─────────────────────────────────────────────
-   Responsive
-   ───────────────────────────────────────────── */
-@media (max-width: 1100px) { .al-filters-grid { grid-template-columns: 1fr 1fr 1fr; } }
-@media (max-width: 900px) { .al-stats { grid-template-columns: repeat(2, 1fr); } }
-@media (max-width: 640px) {
-    .al-stats { grid-template-columns: 1fr; }
-    .al-filters-grid { grid-template-columns: 1fr; }
-    .al-header { flex-direction: column; align-items: stretch; }
-    .al-header-right { justify-content: flex-start; }
-    .al-table thead { display: none; }
-    .al-table tbody tr { display: block; padding: 12px; border-bottom: 1px solid #e5e7eb; }
-    body.dark-theme .al-table tbody tr { border-bottom-color: #3d3d4d; }
-    .al-table tbody td { display: block; padding: 4px 0; border: none; }
-    .al-table tbody td::before { content: attr(data-label); display: block; font-size: 10px; font-weight: 700; color: #9ca3af; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 2px; }
-    .al-desc { -webkit-line-clamp: unset; }
-}
+    .al-wrap { max-width: 1300px; margin: 0 auto; }
+    .al-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px; margin-bottom: 20px; }
+    .al-header-left h1 { font-size: 22px; font-weight: 700; color: #1f2937; display: flex; align-items: center; gap: 10px; margin: 0 0 4px 0; }
+    .al-header-left h1 i { color: #2c7a7b; }
+    .al-header-left p { font-size: 13px; color: #6b7280; margin: 0; }
+    .al-header-right { display: flex; gap: 8px; flex-wrap: wrap; }
+    .al-btn { display: inline-flex; align-items: center; gap: 7px; padding: 9px 16px; border-radius: 8px; font-size: 13px; font-weight: 600; cursor: pointer; font-family: inherit; border: none; text-decoration: none; transition: all 0.2s ease; }
+    .al-btn-primary { background: #2c7a7b; color: white; }
+    .al-btn-primary:hover { background: #236162; transform: translateY(-1px); }
+    .al-btn-secondary { background: #f3f4f6; color: #4b5563; }
+    .al-btn-secondary:hover { background: #e5e7eb; }
+    .al-btn-danger { background: #dc2626; color: white; }
+    .al-btn-danger:hover { background: #b91c1c; transform: translateY(-1px); }
+    .al-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }
+    .al-stat { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px 18px; display: flex; align-items: center; gap: 14px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+    .al-stat-icon { width: 44px; height: 44px; border-radius: 10px; background: #e6f4f4; color: #2c7a7b; display: flex; align-items: center; justify-content: center; font-size: 18px; flex-shrink: 0; }
+    .al-stat-info { flex: 1; min-width: 0; }
+    .al-stat-value { font-size: 22px; font-weight: 800; color: #1f2937; line-height: 1.2; }
+    .al-stat-label { font-size: 11px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.4px; margin-top: 2px; }
+    .al-filters { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px 18px; margin-bottom: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }
+    .al-filters-grid { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr 1fr auto; gap: 10px; align-items: end; }
+    .al-field label { display: block; font-size: 11px; font-weight: 600; color: #4b5563; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 5px; }
+    .al-field input, .al-field select { width: 100%; padding: 9px 12px; border: 1px solid #e5e7eb; border-radius: 8px; font-size: 13px; font-family: inherit; background: #ffffff; color: #1f2937; -webkit-text-fill-color: #1f2937; box-sizing: border-box; }
+    .al-field input:focus, .al-field select:focus { outline: none; border-color: #2c7a7b; box-shadow: 0 0 0 3px rgba(44,122,123,0.12); }
+    .al-filter-actions { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; justify-content: space-between; align-items: center; }
+    .al-active-filters { font-size: 12px; color: #6b7280; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .al-chip { display: inline-flex; align-items: center; gap: 5px; background: #e6f4f4; color: #2c7a7b; padding: 3px 10px; border-radius: 20px; font-size: 11px; font-weight: 600; }
+    .al-table-wrap { background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
+    .al-table { width: 100%; border-collapse: collapse; }
+    .al-table thead th { background: #f9fafb; color: #6b7280; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; padding: 11px 14px; text-align: left; border-bottom: 1px solid #e5e7eb; white-space: nowrap; }
+    .al-table tbody td { padding: 12px 14px; font-size: 13px; color: #374151; border-bottom: 1px solid #f3f4f6; vertical-align: top; }
+    .al-table tbody tr:last-child td { border-bottom: none; }
+    .al-table tbody tr:hover { background: #f9fafb; }
+    .al-typ { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; font-size: 12px; padding: 4px 10px; border-radius: 20px; white-space: nowrap; }
+    .al-typ i { font-size: 11px; }
+    .al-typ-login { background: #dbeafe; color: #1e40af; }
+    .al-typ-logout { background: #f3f4f6; color: #4b5563; }
+    .al-typ-approve { background: #d1fae5; color: #065f46; }
+    .al-typ-reject { background: #fee2e2; color: #991b1b; }
+    .al-typ-candidate { background: #e6f4f4; color: #2c7a7b; }
+    .al-typ-voter { background: #ede9fe; color: #5b21b6; }
+    .al-typ-election { background: #cffafe; color: #0e7490; }
+    .al-typ-post { background: #fef3c7; color: #92400e; }
+    .al-typ-delete { background: #fee2e2; color: #991b1b; }
+    .al-typ-reset { background: #fce7f3; color: #9d174d; }
+    .al-typ-maintenance { background: #f3f4f6; color: #6b7280; }
+    .al-typ-withdraw { background: #fef3c7; color: #92400e; }
+    .al-typ-default { background: #f3f4f6; color: #4b5563; }
+    .al-user { font-weight: 600; color: #1f2937; display: inline-flex; align-items: center; gap: 6px; }
+    .al-user i { color: #9ca3af; font-size: 11px; }
+    .al-desc { color: #4b5563; line-height: 1.5; max-width: 500px; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; cursor: pointer; }
+    .al-desc:hover { color: #1f2937; }
+    .al-date { font-size: 12px; color: #6b7280; white-space: nowrap; }
+    .al-date strong { display: block; color: #374151; font-weight: 600; }
+    .al-empty { padding: 60px 20px; text-align: center; color: #9ca3af; }
+    .al-empty i { font-size: 48px; display: block; margin-bottom: 12px; color: #d1d5db; }
+    .al-pager { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 16px; padding: 12px 0; }
+    .al-pager-info { font-size: 13px; color: #6b7280; }
+    .al-pager-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .al-pager-btn { min-width: 36px; height: 36px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 0 12px; background: #ffffff; border: 1px solid #e5e7eb; border-radius: 8px; color: #4b5563; font-size: 13px; font-weight: 600; text-decoration: none; cursor: pointer; transition: all 0.2s; font-family: inherit; }
+    .al-pager-btn:hover:not(.disabled):not(.active) { background: #f9fafb; border-color: #2c7a7b; color: #2c7a7b; }
+    .al-pager-btn.active { background: #2c7a7b; color: white; border-color: #2c7a7b; }
+    .al-pager-btn.disabled { opacity: 0.4; cursor: not-allowed; pointer-events: none; }
+    .al-pager-ellipsis { padding: 0 4px; color: #9ca3af; font-size: 13px; }
+    .al-msg { padding: 12px 18px; border-radius: 12px; margin-bottom: 16px; font-size: 13px; display: flex; align-items: center; gap: 10px; }
+    .al-msg.success { background: #d1fae5; color: #065f46; border-left: 3px solid #10b981; }
+    .al-msg.error { background: #fee2e2; color: #991b1b; border-left: 3px solid #dc2626; }
+    .al-modal { display: none; position: fixed; inset: 0; background: rgba(15,23,42,0.6); z-index: 1000; padding: 20px; overflow-y: auto; }
+    .al-modal.open { display: flex; align-items: flex-start; justify-content: center; }
+    .al-modal-content { background: #ffffff; border-radius: 14px; width: 100%; max-width: 600px; margin: 60px 0; box-shadow: 0 20px 60px rgba(0,0,0,0.3); overflow: hidden; animation: alSlide 0.25s ease; }
+    @keyframes alSlide { from { transform: translateY(-24px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+    .al-modal-header { background: #2c7a7b; color: white; padding: 16px 22px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .al-modal-header h4 { margin: 0; font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .al-modal-close { background: rgba(255,255,255,0.15); border: none; color: white; width: 28px; height: 28px; border-radius: 50%; cursor: pointer; font-size: 14px; display: inline-flex; align-items: center; justify-content: center; transition: background 0.15s; }
+    .al-modal-close:hover { background: rgba(255,255,255,0.3); }
+    .al-modal-body { padding: 22px; }
+    .al-detail-row { display: flex; gap: 14px; padding: 10px 0; border-bottom: 1px solid #f3f4f6; font-size: 13px; }
+    .al-detail-row:last-child { border-bottom: none; }
+    .al-detail-row strong { color: #6b7280; font-weight: 600; min-width: 100px; flex-shrink: 0; }
+    .al-detail-row span { color: #1f2937; word-break: break-word; }
+    .al-detail-desc { background: #f9fafb; border-radius: 8px; padding: 12px 14px; font-size: 13px; color: #374151; line-height: 1.6; word-break: break-word; }
+    .al-warning { background: #fef2f2; color: #991b1b; padding: 12px 14px; border-radius: 10px; font-size: 13px; line-height: 1.5; margin-bottom: 18px; border-left: 3px solid #dc2626; }
+    .al-input-row { margin-bottom: 14px; }
+    .al-input-row label { display: block; font-size: 12px; font-weight: 600; color: #374151; margin-bottom: 6px; }
+    .al-input-row input { width: 100%; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 13px; font-family: inherit; box-sizing: border-box; }
+    .al-input-row input:focus { outline: none; border-color: #dc2626; box-shadow: 0 0 0 3px rgba(220,38,38,0.15); }
+    body.dark-theme .al-header-left h1 { color: #f3f4f6; }
+    body.dark-theme .al-header-left p { color: #9ca3af; }
+    body.dark-theme .al-btn-secondary { background: #2d2d3d; color: #cbd5e1; }
+    body.dark-theme .al-btn-secondary:hover { background: #3d3d4d; }
+    body.dark-theme .al-stat, body.dark-theme .al-filters, body.dark-theme .al-table-wrap { background: #1e1e2e; border-color: #3d3d4d; }
+    body.dark-theme .al-stat-value { color: #f3f4f6; }
+    body.dark-theme .al-stat-label { color: #9ca3af; }
+    body.dark-theme .al-stat-icon { background: rgba(44,122,123,0.2); }
+    body.dark-theme .al-field label { color: #cbd5e1; }
+    body.dark-theme .al-field input, body.dark-theme .al-field select { background: #2d2d3d; border-color: #3d3d4d; color: #f3f4f6; -webkit-text-fill-color: #f3f4f6; }
+    body.dark-theme .al-field input:focus, body.dark-theme .al-field select:focus { border-color: #4fd1c5; }
+    body.dark-theme .al-table thead th { background: #2d2d3d; color: #cbd5e1; border-bottom-color: #3d3d4d; }
+    body.dark-theme .al-table tbody td { color: #e5e7eb; border-bottom-color: #2d2d3d; }
+    body.dark-theme .al-table tbody tr:hover { background: #25253a; }
+    body.dark-theme .al-user { color: #f3f4f6; }
+    body.dark-theme .al-desc { color: #cbd5e1; }
+    body.dark-theme .al-date strong { color: #e5e7eb; }
+    body.dark-theme .al-chip { background: rgba(44,122,123,0.25); color: #a7f3d0; }
+    body.dark-theme .al-pager-btn { background: #1e1e2e; border-color: #3d3d4d; color: #cbd5e1; }
+    body.dark-theme .al-pager-btn:hover:not(.disabled):not(.active) { background: #2d2d3d; border-color: #4fd1c5; color: #4fd1c5; }
+    body.dark-theme .al-pager-btn.active { background: #2c7a7b; color: white; border-color: #2c7a7b; }
+    body.dark-theme .al-pager-info { color: #9ca3af; }
+    body.dark-theme .al-msg.success { background: #064e3b; color: #a7f3d0; }
+    body.dark-theme .al-msg.error { background: #7f1d1d; color: #fecaca; }
+    body.dark-theme .al-empty { color: #9ca3af; }
+    body.dark-theme .al-empty i { color: #4b5563; }
+    body.dark-theme .al-modal-content { background: #1e1e2e; }
+    body.dark-theme .al-modal-body { color: #e5e7eb; }
+    body.dark-theme .al-detail-row { border-bottom-color: #3d3d4d; }
+    body.dark-theme .al-detail-row strong { color: #9ca3af; }
+    body.dark-theme .al-detail-row span { color: #f3f4f6; }
+    body.dark-theme .al-detail-desc { background: #2d2d3d; color: #cbd5e1; }
+    @media (max-width: 1100px) { .al-filters-grid { grid-template-columns: 1fr 1fr 1fr; } }
+    @media (max-width: 900px) { .al-stats { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 640px) {
+        .al-stats { grid-template-columns: 1fr; }
+        .al-filters-grid { grid-template-columns: 1fr; }
+        .al-header { flex-direction: column; align-items: stretch; }
+        .al-header-right { justify-content: flex-start; }
+        .al-table thead { display: none; }
+        .al-table tbody tr { display: block; padding: 12px; border-bottom: 1px solid #e5e7eb; }
+        body.dark-theme .al-table tbody tr { border-bottom-color: #3d3d4d; }
+        .al-table tbody td { display: block; padding: 4px 0; border: none; }
+        .al-table tbody td::before { content: attr(data-label); display: block; font-size: 10px; font-weight: 700; color: #9ca3af; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 2px; }
+        .al-desc { -webkit-line-clamp: unset; }
+    }
 </style>
 
+<!-- MOVE THE SCRIPT TO THE TOP AND WRAP IN DOMCONTENTLOADED -->
+<script>
+document.addEventListener('DOMContentLoaded', function() {
+    // Detail Modal Functions
+    window.openDetail = function(id, type, user, desc, date) {
+        document.getElementById('alDetailId').textContent = '#' + id;
+        document.getElementById('alDetailType').textContent = type || '—';
+        document.getElementById('alDetailUser').textContent = user || 'system';
+        document.getElementById('alDetailDate').textContent = date || '—';
+        document.getElementById('alDetailDesc').textContent = desc || '—';
+        document.getElementById('alDetailModal').classList.add('open');
+    };
+    window.closeDetail = function() { document.getElementById('alDetailModal').classList.remove('open'); };
+
+    // Cleanup Modal Functions
+    window.openCleanupModal = function() { document.getElementById('alCleanupModal').classList.add('open'); };
+    window.closeCleanupModal = function() { document.getElementById('alCleanupModal').classList.remove('open'); };
+
+    // Attach event listeners to buttons
+    const clearBtn = document.getElementById('clearLogsBtn');
+    if (clearBtn) {
+        clearBtn.addEventListener('click', function(e) {
+            e.preventDefault();
+            window.openCleanupModal();
+        });
+    }
+
+    // Close modals on Escape key
+    document.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape') { 
+            window.closeDetail(); 
+            window.closeCleanupModal(); 
+        }
+    });
+});
+</script>
+
 <div class="al-wrap">
-    <!-- Header -->
     <div class="al-header">
         <div class="al-header-left">
             <h1><i class="fas fa-history"></i> Activity Logs</h1>
@@ -440,13 +356,13 @@ body.dark-theme .al-detail-desc { background: #2d2d3d; color: #cbd5e1; }
             <a class="al-btn al-btn-secondary" href="<?= htmlspecialchars(logUrl(['export' => 'csv'])) ?>">
                 <i class="fas fa-download"></i> Export CSV
             </a>
-            <button type="button" class="al-btn al-btn-danger" onclick="openCleanupModal()">
+            <!-- FIXED: Changed onclick to ID-based listener -->
+            <button type="button" id="clearLogsBtn" class="al-btn al-btn-danger">
                 <i class="fas fa-broom"></i> Clear Old Logs
             </button>
         </div>
     </div>
 
-    <!-- Action message -->
     <?php if (!empty($actionMessage)): ?>
         <div class="al-msg <?= htmlspecialchars($actionMessageType) ?>">
             <i class="fas <?= $actionMessageType === 'success' ? 'fa-check-circle' : 'fa-exclamation-circle' ?>"></i>
@@ -454,7 +370,6 @@ body.dark-theme .al-detail-desc { background: #2d2d3d; color: #cbd5e1; }
         </div>
     <?php endif; ?>
 
-    <!-- Stats -->
     <div class="al-stats">
         <div class="al-stat">
             <div class="al-stat-icon"><i class="fas fa-list-ul"></i></div>
@@ -486,7 +401,6 @@ body.dark-theme .al-detail-desc { background: #2d2d3d; color: #cbd5e1; }
         </div>
     </div>
 
-    <!-- Filters -->
     <form class="al-filters" method="get">
         <input type="hidden" name="page" value="activity_logs">
         <div class="al-filters-grid">
@@ -559,7 +473,6 @@ body.dark-theme .al-detail-desc { background: #2d2d3d; color: #cbd5e1; }
         </div>
     </form>
 
-    <!-- Table -->
     <?php if (empty($logs)): ?>
         <div class="al-table-wrap">
             <div class="al-empty">
@@ -624,7 +537,6 @@ body.dark-theme .al-detail-desc { background: #2d2d3d; color: #cbd5e1; }
             </table>
         </div>
 
-        <!-- Pagination -->
         <div class="al-pager">
             <div class="al-pager-info">
                 Showing <strong><?= number_format($offset + 1) ?></strong>–<strong><?= number_format(min($offset + $perPage, $totalRows)) ?></strong>
@@ -661,7 +573,6 @@ body.dark-theme .al-detail-desc { background: #2d2d3d; color: #cbd5e1; }
     <?php endif; ?>
 </div>
 
-<!-- Detail modal -->
 <div class="al-modal" id="alDetailModal" onclick="if(event.target===this) closeDetail()">
     <div class="al-modal-content" onclick="event.stopPropagation()">
         <div class="al-modal-header">
@@ -681,7 +592,6 @@ body.dark-theme .al-detail-desc { background: #2d2d3d; color: #cbd5e1; }
     </div>
 </div>
 
-<!-- Cleanup modal -->
 <div class="al-modal" id="alCleanupModal" onclick="if(event.target===this) closeCleanupModal()">
     <div class="al-modal-content" onclick="event.stopPropagation()" style="max-width: 480px;">
         <div class="al-modal-header" style="background: #dc2626;">
@@ -707,20 +617,3 @@ body.dark-theme .al-detail-desc { background: #2d2d3d; color: #cbd5e1; }
         </div>
     </div>
 </div>
-
-<script>
-function openDetail(id, type, user, desc, date) {
-    document.getElementById('alDetailId').textContent = '#' + id;
-    document.getElementById('alDetailType').textContent = type || '—';
-    document.getElementById('alDetailUser').textContent = user || 'system';
-    document.getElementById('alDetailDate').textContent = date || '—';
-    document.getElementById('alDetailDesc').textContent = desc || '—';
-    document.getElementById('alDetailModal').classList.add('open');
-}
-function closeDetail() { document.getElementById('alDetailModal').classList.remove('open'); }
-function openCleanupModal() { document.getElementById('alCleanupModal').classList.add('open'); }
-function closeCleanupModal() { document.getElementById('alCleanupModal').classList.remove('open'); }
-document.addEventListener('keydown', function(e) {
-    if (e.key === 'Escape') { closeDetail(); closeCleanupModal(); }
-});
-</script>
