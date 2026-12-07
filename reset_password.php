@@ -4,26 +4,26 @@ error_reporting(E_ALL);
 ini_set('display_errors', 1);
 ini_set('display_startup_errors', 1);
 
-// Include database connection
-include("conn.php");
+require_once __DIR__ . '/conn.php';
 
+use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
 
-// Load SendGrid autoloader if exists
 if (file_exists(__DIR__ . '/vendor/autoload.php')) {
     require_once __DIR__ . '/vendor/autoload.php';
 }
 
-// Handle password reset via token
 if (isset($_GET['token']) && !isset($_POST['ajax'])) {
     $token = $_GET['token'];
     
     try {
-        $stmt = $conn->prepare("SELECT user_id, expiry FROM password_reset_tokens WHERE token = ? AND expiry > NOW()");
-        $stmt->execute([$token]);
+        $resetRecord = $db->password_reset_tokens->findOne([
+            'token' => $token,
+            'expiry' => ['$gt' => new UTCDateTime()]
+        ]);
         
-        if ($stmt->rowCount() == 1) {
-            $resetData = $stmt->fetch(PDO::FETCH_ASSOC);
-            $userId = $resetData['user_id'];
+        if ($resetRecord) {
+            $userId = (string)$resetRecord['user_id'];
             ?>
             <!DOCTYPE html>
             <html lang="en">
@@ -387,7 +387,6 @@ if (isset($_GET['token']) && !isset($_POST['ajax'])) {
 
                 <script>
                 document.addEventListener('DOMContentLoaded', function() {
-                    // ---------- Theme ----------
                     function setTheme(theme) {
                         const themeBtn = document.getElementById('themeToggleBtn');
                         if (theme === 'light') {
@@ -418,7 +417,6 @@ if (isset($_GET['token']) && !isset($_POST['ajax'])) {
                         });
                     }
 
-                    // ---------- Password strength ----------
                     const passwordField = document.getElementById('password');
                     if (passwordField) {
                         passwordField.addEventListener('input', function() {
@@ -447,7 +445,6 @@ if (isset($_GET['token']) && !isset($_POST['ajax'])) {
                         });
                     }
 
-                    // ---------- Form submission ----------
                     document.getElementById('resetForm').addEventListener('submit', async function(e) {
                         e.preventDefault();
 
@@ -473,7 +470,7 @@ if (isset($_GET['token']) && !isset($_POST['ajax'])) {
                             const formData = new FormData(this);
                             formData.append('ajax', '1');
 
-                            const response = await fetch('test_reset.php', {
+                            const response = await fetch('reset_password.php', {
                                 method: 'POST',
                                 body: formData
                             });
@@ -710,45 +707,47 @@ if (isset($_GET['token']) && !isset($_POST['ajax'])) {
             <?php
             exit();
         }
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         die("Database error: " . $e->getMessage());
     }
 }
 
-// Handle AJAX requests (password reset or test email)
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
     header('Content-Type: application/json');
     
-    // ---------- Password reset submission ----------
     if (isset($_POST['user_id']) && isset($_POST['token']) && isset($_POST['password'])) {
-        $userId = intval($_POST['user_id']);
+        $userId = trim($_POST['user_id']);
         $token = $_POST['token'];
         $password = $_POST['password'];
         
         try {
-            $stmt = $conn->prepare("SELECT user_id FROM password_reset_tokens WHERE token = ? AND user_id = ? AND expiry > NOW()");
-            $stmt->execute([$token, $userId]);
+            $resetRecord = $db->password_reset_tokens->findOne([
+                'token' => $token,
+                'user_id' => $userId,
+                'expiry' => ['$gt' => new UTCDateTime()]
+            ]);
             
-            if ($stmt->rowCount() == 1) {
+            if ($resetRecord) {
                 $hashedPassword = password_hash($password, PASSWORD_DEFAULT);
-                $updateStmt = $conn->prepare("UPDATE users SET password = ? WHERE id = ?");
-                $updateStmt->execute([$hashedPassword, $userId]);
                 
-                $deleteStmt = $conn->prepare("DELETE FROM password_reset_tokens WHERE token = ?");
-                $deleteStmt->execute([$token]);
+                $db->users->updateOne(
+                    ['_id' => new ObjectId($userId)],
+                    ['$set' => ['password' => $hashedPassword]]
+                );
+                
+                $db->password_reset_tokens->deleteOne(['token' => $token]);
                 
                 echo json_encode(['success' => true, 'message' => 'Password reset successful. Redirecting to login...']);
             } else {
                 echo json_encode(['success' => false, 'message' => 'Invalid or expired token. Please request a new reset link.']);
             }
-        } catch (PDOException $e) {
+        } catch (Exception $e) {
             error_log("Password reset error: " . $e->getMessage());
             echo json_encode(['success' => false, 'message' => 'An error occurred. Please try again.']);
         }
         exit();
     }
     
-    // ---------- Test email ----------
     if (isset($_POST['email'])) {
         $email = trim($_POST['email']);
         $response = ['success' => false, 'message' => ''];
@@ -766,7 +765,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
         $emailSent = false;
         $method = 'None';
         
-        // Try SendGrid
         $sendgridApiKey = getenv('SENDGRID_API_KEY');
         if ($sendgridApiKey && class_exists('SendGrid\Mail\Mail')) {
             try {
@@ -796,7 +794,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
             }
         }
         
-        // Try Resend
         if (!$emailSent) {
             $resendApiKey = getenv('RESEND_API_KEY');
             if ($resendApiKey) {
@@ -848,8 +845,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
         exit();
     }
 }
-
-// Display test page (GET request)
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -1295,7 +1290,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
 
     <script>
     document.addEventListener('DOMContentLoaded', function() {
-        // ---------- Theme ----------
         function setTheme(theme) {
             const themeBtn = document.getElementById('themeToggleBtn');
             if (theme === 'light') {
@@ -1326,7 +1320,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
             });
         }
 
-        // ---------- Test email form ----------
         document.getElementById('testForm').addEventListener('submit', async function(e) {
             e.preventDefault();
 
@@ -1347,7 +1340,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['ajax'])) {
                 formData.append('ajax', '1');
                 formData.append('email', email.value);
 
-                const response = await fetch('test_reset.php', {
+                const response = await fetch('reset_password.php', {
                     method: 'POST',
                     body: formData
                 });
