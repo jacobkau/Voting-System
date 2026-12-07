@@ -4,7 +4,7 @@ ini_set('display_errors', 1);
 ini_set('display_startup_errors', 1);
 error_reporting(E_ALL);
 
-include("conn.php");
+require_once __DIR__ . '/conn.php';
 
 $username = $_SESSION['username'] ?? 'Guest';
 $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] === true;
@@ -19,7 +19,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         padding: 0 20px;
     }
 
-    /* Hero — compact and professional */
     .help-hero {
         background-color: #2c7a7b;
         border-radius: 16px;
@@ -83,7 +82,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         opacity: 0.85;
     }
 
-    /* Guide sections */
     .guide-section {
         background: #ffffff;
         border-radius: 16px;
@@ -155,7 +153,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         max-height: 3000px;
     }
 
-    /* Guide card */
     .guide-card {
         display: flex;
         gap: 18px;
@@ -267,7 +264,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         flex-shrink: 0;
     }
 
-    /* Tip / warning boxes */
     .tip-box {
         background: #fef3c7;
         border-left: 3px solid #f59e0b;
@@ -314,7 +310,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
 
     body.dark-theme .warning-box i { color: #fecaca; }
 
-    /* FAQ */
     .faq-item {
         padding: 14px 0;
         border-bottom: 1px solid #e5e7eb;
@@ -364,7 +359,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
 
     .faq-answer.show { display: block; }
 
-    /* Contact info */
     .contact-list {
         list-style: none;
         padding: 0;
@@ -404,7 +398,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
 </style>
 
 <div class="help-container">
-    <!-- Hero -->
     <div class="help-hero">
         <div class="help-hero-icon">
             <i class="fas fa-question-circle"></i>
@@ -419,7 +412,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         </div>
     </div>
 
-    <!-- 1. Getting Started -->
     <div class="guide-section">
         <div class="section-header" onclick="toggleSection(this)">
             <div class="section-title">
@@ -447,7 +439,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         </div>
     </div>
 
-    <!-- 2. Voting Guide -->
     <div class="guide-section">
         <div class="section-header" onclick="toggleSection(this)">
             <div class="section-title">
@@ -486,7 +477,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         </div>
     </div>
 
-    <!-- 3. Becoming a Candidate -->
     <div class="guide-section">
         <div class="section-header" onclick="toggleSection(this)">
             <div class="section-title">
@@ -526,7 +516,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         </div>
     </div>
 
-    <!-- 4. Viewing Results -->
     <div class="guide-section">
         <div class="section-header" onclick="toggleSection(this)">
             <div class="section-title">
@@ -561,7 +550,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         </div>
     </div>
 
-    <!-- 5. Managing Your Profile -->
     <div class="guide-section">
         <div class="section-header" onclick="toggleSection(this)">
             <div class="section-title">
@@ -597,7 +585,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         </div>
     </div>
 
-    <!-- 6. FAQ -->
     <div class="guide-section">
         <div class="section-header" onclick="toggleSection(this)">
             <div class="section-title">
@@ -663,7 +650,6 @@ $isLoggedIn = isset($_SESSION['user_logged_in']) && $_SESSION['user_logged_in'] 
         </div>
     </div>
 
-    <!-- 7. Need More Help -->
     <div class="guide-section">
         <div class="section-header" onclick="toggleSection(this)">
             <div class="section-title">
