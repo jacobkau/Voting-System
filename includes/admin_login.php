@@ -1,10 +1,6 @@
 <?php
 require_once __DIR__ . '/conn.php';
 
-if (!isset($conn) && isset($db)) {
-    $conn = $db;
-}
-
 if (isset($_SESSION['admin_id'])) {
     header("Location: main.php");
     exit();
@@ -20,12 +16,13 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
         $error = "Username and password are required.";
     } else {
         try {
-            $stmt = $conn->prepare("SELECT id, username, password FROM admin WHERE username = :username");
-            $stmt->execute([':username' => $username]);
-            $row = $stmt->fetch(PDO::FETCH_ASSOC);
+            // MongoDB Query to find the admin
+            $collection = $db->admin;
+            $row = $collection->findOne(['username' => $username]);
 
             if ($row) {
-                $admin_id    = $row["id"];
+                // MongoDB uses _id instead of id
+                $admin_id    = (string)$row["_id"]; 
                 $db_username = $row["username"];
                 $db_password = $row["password"];
 
@@ -35,22 +32,13 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
                     $_SESSION['username'] = $db_username;
 
                     try {
-                        $conn->exec("CREATE TABLE IF NOT EXISTS event_log (
-                            id INT AUTO_INCREMENT PRIMARY KEY,
-                            username VARCHAR(50),
-                            event_type VARCHAR(50),
-                            event_description VARCHAR(255),
-                            date TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                        );");
-
-                        $eventStmt = $conn->prepare(
-                            "INSERT INTO event_log (username, event_type, event_description)
-                             VALUES (:user, :type, :desc)"
-                        );
-                        $eventStmt->execute([
-                            ':user' => $db_username,
-                            ':type' => "Admin Login",
-                            ':desc' => "Admin logged in successfully."
+                        // MongoDB insert for event log
+                        $event_log = $db->event_log;
+                        $event_log->insertOne([
+                            'username' => $db_username,
+                            'event_type' => "Admin Login",
+                            'event_description' => "Admin logged in successfully.",
+                            'date' => new MongoDB\BSON\UTCDateTime() 
                         ]);
                     } catch (Exception $logError) {
                         error_log("Event Log Error: " . $logError->getMessage());
@@ -409,7 +397,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
             }, 5000);
         }
         
-        // Reset loading state if user navigates back
         window.addEventListener('pageshow', function() {
             if (loginBtn) {
                 loginBtn.classList.remove('loading');
@@ -417,7 +404,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
             }
         });
         
-        // Remove error message when user starts typing
         if (usernameInput) {
             usernameInput.addEventListener('focus', function() {
                 const error = document.querySelector('.error-message');
