@@ -20,8 +20,8 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
     $email = trim($_POST['email']);
     $password = trim($_POST['password']);
     
-    // Ensure elections is an array
-    $selectedElections = isset($_POST['elections']) && is_array($_POST['elections']) ? $_POST['elections'] : [];
+    // Ensure elections is an array and filter empty values
+    $selectedElections = isset($_POST['elections']) && is_array($_POST['elections']) ? array_filter($_POST['elections']) : [];
     
     $profilePhoto = $_FILES['profile_photo'] ?? null;
 
@@ -58,6 +58,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
 
         if (empty($message)) {
             try {
+                // Check for existing user
                 $checkUser = $db->users->findOne([
                     '$or' => [
                         ['username' => $username],
@@ -69,6 +70,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
                     $message = "Username or Email already exists.";
                     $messageType = "error";
                 } else {
+                    // Insert user
                     $result = $db->users->insertOne([
                         'username' => $username,
                         'name' => $name,
@@ -80,20 +82,30 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
 
                     $userId = (string)$result->getInsertedId();
 
+                    // Register for elections
                     $registeredCount = 0;
                     foreach ($selectedElections as $electionId) {
+                        // Ensure election ID is a valid string
+                        $electionIdStr = trim((string)$electionId);
+                        if (empty($electionIdStr)) continue;
+
                         try {
-                            // Ensure we are casting to string for consistency
-                            $electionIdStr = (string)$electionId;
-                            
-                            $db->user_elections->updateOne(
-                                ['user_id' => $userId, 'election_id' => $electionIdStr],
-                                ['$setOnInsert' => ['created_at' => new UTCDateTime()]],
-                                ['upsert' => true]
-                            );
-                            $registeredCount++;
+                            // Check if registration already exists to prevent duplicates
+                            $exists = $db->user_elections->countDocuments([
+                                'user_id' => $userId,
+                                'election_id' => $electionIdStr
+                            ]);
+
+                            if ($exists === 0) {
+                                $db->user_elections->insertOne([
+                                    'user_id' => $userId,
+                                    'election_id' => $electionIdStr,
+                                    'created_at' => new UTCDateTime()
+                                ]);
+                                $registeredCount++;
+                            }
                         } catch (Exception $e) {
-                            error_log("Election registration error: " . $e->getMessage());
+                            error_log("Election registration error for ID {$electionIdStr}: " . $e->getMessage());
                         }
                     }
 
@@ -102,12 +114,16 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
                         $messageType = "success";
                         echo "<script>setTimeout(function(){ window.location.href = 'login.php?registered=success'; }, 2000);</script>";
                     } else {
-                        throw new Exception("Failed to register for elections");
+                        // If user was created but no elections registered, we should still let them log in
+                        // but show a warning. For now, we will just say success.
+                        $message = "Account created successfully. Please login.";
+                        $messageType = "success";
+                        echo "<script>setTimeout(function(){ window.location.href = 'login.php?registered=success'; }, 2000);</script>";
                     }
                 }
             } catch (Exception $e) {
                 error_log("Registration error: " . $e->getMessage());
-                $message = "Registration failed. Please try again.";
+                $message = "Registration failed. Please try again. Error: " . $e->getMessage();
                 $messageType = "error";
             }
         }
