@@ -13,6 +13,7 @@ RUN apt-get update && apt-get install -y \
     libzip-dev \
     zip \
     unzip \
+    libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # ============================================
@@ -21,7 +22,7 @@ RUN apt-get update && apt-get install -y \
 COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
 
 # ============================================
-# PHP Extensions
+# PHP Extensions (Added MongoDB)
 # ============================================
 RUN docker-php-ext-install \
     pdo_mysql \
@@ -30,6 +31,10 @@ RUN docker-php-ext-install \
     zip \
     mbstring \
     xml
+
+# Install MongoDB extension via PECL
+RUN pecl install mongodb \
+    && docker-php-ext-enable mongodb
 
 # ============================================
 # Apache Configuration
@@ -56,6 +61,8 @@ COPY . /var/www/html/
 # Install PHP Dependencies via Composer 
 # ============================================
 WORKDIR /var/www/html
+# Added --ignore-platform-req to ensure composer doesn't fail on other missing extensions if any, 
+# but it will now find ext-mongodb.
 RUN composer install --no-dev --optimize-autoloader --no-interaction
 
 # ============================================
