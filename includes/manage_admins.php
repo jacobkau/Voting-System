@@ -1,14 +1,13 @@
 <?php
-// Buffer output from the very first line — this prevents any stray
-// PHP warning from polluting JSON responses later in the file.
+// Buffer output from the very first line
 ob_start();
 
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
-require_once __DIR__ . '/conn.php';
+require_once __DIR__ . '/../conn.php';
 
-// Cloudinary helpers (extractPublicIdFromUrl, defaultAvatarUrl)
+// Cloudinary helpers
 require_once __DIR__ . '/../cloudinary.php';
 
 // Admin Authentication
@@ -31,41 +30,40 @@ if (!function_exists('resolveAdminImageUrl')) {
    AJAX: get_admin
    ===================================================================== */
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['action'] == 'get_admin') {
-    ob_clean();                              // discard any stray warnings
+    ob_clean();
     header('Content-Type: application/json');
 
-    $adminId = isset($_POST['admin_id']) ? intval($_POST['admin_id']) : 0;
+    $adminId = isset($_POST['admin_id']) ? trim($_POST['admin_id']) : '';
 
-    if ($adminId <= 0) {
+    if (empty($adminId)) {
         echo json_encode(['error' => 'Invalid admin ID']);
         exit();
     }
 
     try {
-        $stmt = $conn->prepare("
-            SELECT id, username, name AS fullname, email, profile_photo, created_on
-            FROM admin
-            WHERE id = ?
-        ");
-        $stmt->execute([$adminId]);
-        $admin = $stmt->fetch(PDO::FETCH_ASSOC);
+        $admin = $db->admin->findOne(['_id' => new MongoDB\BSON\ObjectId($adminId)]);
 
         if (!$admin) {
             echo json_encode(['error' => 'Admin not found']);
             exit();
         }
 
+        // Format the created_at date
+        $createdOn = isset($admin['created_at']) && $admin['created_at'] instanceof MongoDB\BSON\UTCDateTime 
+            ? $admin['created_at']->toDateTime()->format('M d, Y') 
+            : 'N/A';
+
         echo json_encode([
             'success'        => true,
-            'id'             => $admin['id'],
+            'id'             => (string)$admin['_id'],
             'username'       => $admin['username'],
-            'fullname'       => $admin['fullname'] ?? 'N/A',
+            'fullname'       => $admin['name'] ?? 'N/A',
             'email'          => $admin['email'],
-            'profile_photo'  => resolveAdminImageUrl($admin['profile_photo']),
-            'created_on'     => $admin['created_on'],
+            'profile_photo'  => resolveAdminImageUrl($admin['profile_photo'] ?? ''),
+            'created_on'     => $createdOn,
         ]);
 
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         echo json_encode(['error' => 'Database error: ' . $e->getMessage()]);
     }
     exit();
@@ -99,10 +97,13 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
     }
 
     try {
-        // Check both username AND email collisions with specific messages
-        $check = $conn->prepare("SELECT id, username, email FROM admin WHERE username = ? OR email = ?");
-        $check->execute([$username, $email]);
-        $existing = $check->fetch(PDO::FETCH_ASSOC);
+        // Case-insensitive check for existing username or email
+        $existing = $db->admin->findOne([
+            '$or' => [
+                ['username' => new MongoDB\BSON\Regex('^' . preg_quote($username) . '$', 'i')],
+                ['email' => new MongoDB\BSON\Regex('^' . preg_quote($email) . '$', 'i')]
+            ]
+        ]);
 
         if ($existing) {
             if (strcasecmp($existing['username'], $username) === 0) {
@@ -117,14 +118,17 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
 
         $hash = password_hash($password, PASSWORD_DEFAULT);
 
-        $stmt = $conn->prepare("
-            INSERT INTO admin (username, password, name, email)
-            VALUES (?, ?, ?, ?)
-        ");
-        $stmt->execute([$username, $hash, $fullname, $email]);
+        $db->admin->insertOne([
+            'username' => $username,
+            'password' => $hash,
+            'name'     => $fullname,
+            'email'    => $email,
+            'profile_photo' => '',
+            'created_at' => new MongoDB\BSON\UTCDateTime()
+        ]);
 
         echo json_encode(['success' => true, 'message' => 'Admin added successfully']);
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         echo json_encode(['success' => false, 'message' => 'Database error: ' . $e->getMessage()]);
     }
     exit();
@@ -137,13 +141,13 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
     ob_clean();
     header('Content-Type: application/json');
 
-    $adminId  = isset($_POST['admin_id']) ? intval($_POST['admin_id']) : 0;
+    $adminId  = isset($_POST['admin_id']) ? trim($_POST['admin_id']) : '';
     $username = isset($_POST['username']) ? trim($_POST['username']) : '';
     $fullname = isset($_POST['fullname']) ? trim($_POST['fullname']) : '';
     $email    = isset($_POST['email'])    ? trim($_POST['email'])    : '';
     $password = isset($_POST['password']) ? $_POST['password']        : '';
 
-    if ($adminId <= 0 || empty($username) || empty($fullname) || empty($email)) {
+    if (empty($adminId) || empty($username) || empty($fullname) || empty($email)) {
         echo json_encode(['success' => false, 'message' => 'All fields are required']);
         exit();
     }
@@ -154,10 +158,18 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
     }
 
     try {
+        $objectId = new MongoDB\BSON\ObjectId($adminId);
+
         // Reject if the new username or email is taken by someone else
-        $check = $conn->prepare("SELECT id, username, email FROM admin WHERE (username = ? OR email = ?) AND id <> ?");
-        $check->execute([$username, $email, $adminId]);
-        $existing = $check->fetch(PDO::FETCH_ASSOC);
+        $existing = $db->admin->findOne([
+            '$and' => [
+                ['_id' => ['$ne' => $objectId]],
+                ['$or' => [
+                    ['username' => new MongoDB\BSON\Regex('^' . preg_quote($username) . '$', 'i')],
+                    ['email' => new MongoDB\BSON\Regex('^' . preg_quote($email) . '$', 'i')]
+                ]]
+            ]
+        ]);
 
         if ($existing) {
             if (strcasecmp($existing['username'], $username) === 0) {
@@ -170,30 +182,27 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
             }
         }
 
+        $updateData = [
+            'username' => $username,
+            'name'     => $fullname,
+            'email'    => $email
+        ];
+
         if (!empty($password)) {
             if (strlen($password) < 8) {
                 echo json_encode(['success' => false, 'message' => 'Password must be at least 8 characters']);
                 exit();
             }
-
-            $hash = password_hash($password, PASSWORD_DEFAULT);
-            $stmt = $conn->prepare("
-                UPDATE admin
-                SET username = ?, name = ?, email = ?, password = ?
-                WHERE id = ?
-            ");
-            $stmt->execute([$username, $fullname, $email, $hash, $adminId]);
-        } else {
-            $stmt = $conn->prepare("
-                UPDATE admin
-                SET username = ?, name = ?, email = ?
-                WHERE id = ?
-            ");
-            $stmt->execute([$username, $fullname, $email, $adminId]);
+            $updateData['password'] = password_hash($password, PASSWORD_DEFAULT);
         }
 
+        $db->admin->updateOne(
+            ['_id' => $objectId],
+            ['$set' => $updateData]
+        );
+
         echo json_encode(['success' => true, 'message' => 'Admin updated successfully']);
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         echo json_encode(['success' => false, 'message' => 'Database error: ' . $e->getMessage()]);
     }
     exit();
@@ -206,36 +215,34 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
     ob_clean();
     header('Content-Type: application/json');
 
-    $adminId = isset($_POST['admin_id']) ? intval($_POST['admin_id']) : 0;
+    $adminId = isset($_POST['admin_id']) ? trim($_POST['admin_id']) : '';
 
-    if ($adminId <= 0) {
+    if (empty($adminId)) {
         echo json_encode(['success' => false, 'message' => 'Invalid admin ID']);
         exit();
     }
 
     // Prevent self-deletion
-    if (isset($_SESSION['admin_id']) && $adminId === intval($_SESSION['admin_id'])) {
+    if (isset($_SESSION['admin_id']) && $adminId === (string)$_SESSION['admin_id']) {
         echo json_encode(['success' => false, 'message' => 'You cannot delete your own account']);
         exit();
     }
 
     try {
         // Prevent deleting the last admin
-        $countStmt = $conn->query("SELECT COUNT(*) FROM admin");
-        $totalAdmins = (int)$countStmt->fetchColumn();
-
+        $totalAdmins = $db->admin->countDocuments();
         if ($totalAdmins <= 1) {
             echo json_encode(['success' => false, 'message' => 'Cannot delete the last remaining admin']);
             exit();
         }
 
-        // Fetch the profile photo so we can remove it from Cloudinary after deletion
-        $photoStmt = $conn->prepare("SELECT profile_photo FROM admin WHERE id = ?");
-        $photoStmt->execute([$adminId]);
-        $photo = $photoStmt->fetchColumn();
+        $objectId = new MongoDB\BSON\ObjectId($adminId);
 
-        $stmt = $conn->prepare("DELETE FROM admin WHERE id = ?");
-        $stmt->execute([$adminId]);
+        // Fetch the profile photo so we can remove it from Cloudinary after deletion
+        $admin = $db->admin->findOne(['_id' => $objectId]);
+        $photo = $admin['profile_photo'] ?? '';
+
+        $db->admin->deleteOne(['_id' => $objectId]);
 
         // Clean up Cloudinary photo (best-effort, after successful delete)
         if (!empty($photo) && preg_match('#^https?://#i', $photo)) {
@@ -251,7 +258,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['action']) && $_POST['a
         }
 
         echo json_encode(['success' => true, 'message' => 'Admin deleted successfully']);
-    } catch (PDOException $e) {
+    } catch (Exception $e) {
         echo json_encode(['success' => false, 'message' => 'Database error: ' . $e->getMessage()]);
     }
     exit();
@@ -264,22 +271,29 @@ $admins = [];
 $errorMessage = "";
 
 try {
-    $stmt = $conn->prepare("
-        SELECT id, username, name AS full_name, email, profile_photo, created_on
-        FROM admin
-        ORDER BY id
-    ");
-    $stmt->execute();
-    $admins = $stmt->fetchAll(PDO::FETCH_ASSOC);
-} catch (PDOException $e) {
+    $cursor = $db->admin->find([], ['sort' => ['_id' => 1]]);
+    foreach ($cursor as $a) {
+        $adminArr = (array)$a;
+        
+        // Format the created_at date
+        $adminArr['created_on'] = isset($adminArr['created_at']) && $adminArr['created_at'] instanceof MongoDB\BSON\UTCDateTime 
+            ? $adminArr['created_at']->toDateTime()->format('Y-m-d H:i:s') 
+            : null;
+            
+        // Map 'name' to 'full_name' for the view
+        $adminArr['full_name'] = $adminArr['name'] ?? 'N/A';
+        
+        $admins[] = $adminArr;
+    }
+} catch (Exception $e) {
     error_log("Error fetching admins: " . $e->getMessage());
     $errorMessage = "Error loading admins. Please try again later.";
 }
 
-$currentAdminId = isset($_SESSION['admin_id']) ? intval($_SESSION['admin_id']) : 0;
+$currentAdminId = isset($_SESSION['admin_id']) ? (string)$_SESSION['admin_id'] : '';
 $totalAdmins    = count($admins);
 
-// Flush any warnings we captured so far — they should never reach the browser
+// Flush any warnings we captured so far
 ob_end_clean();
 ?>
 
@@ -744,13 +758,14 @@ ob_end_clean();
                     </thead>
                     <tbody>
                         <?php foreach ($admins as $a): ?>
-                            <?php $isSelf = ($a['id'] == $currentAdminId); ?>
+                            <?php $isSelf = ((string)$a['_id'] === $currentAdminId); ?>
                             <tr>
                                 <td class="admin-photo-cell">
-                                    <img src="<?php echo htmlspecialchars(resolveAdminImageUrl($a['profile_photo'])); ?>"
+                                    <img src="<?php echo htmlspecialchars(resolveAdminImageUrl($a['profile_photo'] ?? '')); ?>"
                                          alt="<?php echo htmlspecialchars($a['username']); ?>">
                                 </td>
-                                <td><?php echo htmlspecialchars($a['id']); ?></td>
+                                <!-- Show last 6 chars of ObjectId for cleaner display -->
+                                <td title="<?= htmlspecialchars((string)$a['_id']) ?>">...<?php echo htmlspecialchars(substr((string)$a['_id'], -6)); ?></td>
                                 <td>
                                     <?php echo htmlspecialchars($a['username']); ?>
                                     <?php if ($isSelf): ?><span class="you-badge">You</span><?php endif; ?>
@@ -759,12 +774,12 @@ ob_end_clean();
                                 <td><?php echo htmlspecialchars($a['email'] ?? 'N/A'); ?></td>
                                 <td><?php echo $a['created_on'] ? date('M d, Y', strtotime($a['created_on'])) : 'N/A'; ?></td>
                                 <td>
-                                    <button class="btn btn-view" onclick="showAdminInfo(<?php echo $a['id']; ?>, this)">
+                                    <button class="btn btn-view" onclick="showAdminInfo('<?php echo (string)$a['_id']; ?>', this)">
                                         <i class="fas fa-eye"></i> View
                                     </button>
                                     <button class="btn btn-edit"
                                             onclick="editAdmin(
-                                                <?php echo $a['id']; ?>,
+                                                '<?php echo (string)$a['_id']; ?>',
                                                 <?php echo htmlspecialchars(json_encode($a['username'])); ?>,
                                                 <?php echo htmlspecialchars(json_encode($a['full_name'] ?? '')); ?>,
                                                 <?php echo htmlspecialchars(json_encode($a['email'] ?? '')); ?>
@@ -776,7 +791,7 @@ ob_end_clean();
                                             <i class="fas fa-lock"></i> Delete
                                         </button>
                                     <?php else: ?>
-                                        <button class="btn btn-delete" onclick="deleteAdmin(<?php echo $a['id']; ?>, <?php echo htmlspecialchars(json_encode($a['username'])); ?>, this)">
+                                        <button class="btn btn-delete" onclick="deleteAdmin('<?php echo (string)$a['_id']; ?>', <?php echo htmlspecialchars(json_encode($a['username'])); ?>, this)">
                                             <i class="fas fa-trash"></i> Delete
                                         </button>
                                     <?php endif; ?>
@@ -895,7 +910,7 @@ ob_end_clean();
 
         modal.style.display = 'block';
         modalBody.innerHTML = `<div class="loading"><div class="spinner"></div>Loading admin information...</div>`;
-        modalTitle.textContent = `Admin Information - ID: ${adminId}`;
+        modalTitle.textContent = `Admin Information`;
 
         try {
             const response = await fetch('manage_admins.php', {
