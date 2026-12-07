@@ -10,89 +10,80 @@ if (empty($_SESSION['admin_id'])) {
 }
 
 try {
-    $electionsStmt = $conn->query("
-        SELECT id, title, status, start_date, end_date, manual_status, manual_until
-        FROM elections
-        ORDER BY id DESC
-    ");
-    $elections = $electionsStmt->fetchAll(PDO::FETCH_ASSOC);
-
-    // Overwrite `status` with the derived value so the frontend sees the effective status
-    foreach ($elections as &$e) {
-        $e['status'] = effectiveElectionStatus($e);
-    }
-    unset($e);
-
+    // Fetch all elections
+    $electionsCursor = $db->elections->find([], ['sort' => ['_id' => -1]]);
+    
     $out = [];
 
-    foreach ($elections as $election) {
-        $eId = (int)$election['id'];
+    foreach ($electionsCursor as $election) {
+        $eId = (string)$election['_id'];
+        $electionArr = (array)$election;
+
+        // Overwrite `status` with the derived value
+        $electionArr['status'] = effectiveElectionStatus($electionArr);
 
         // Registered voters count
-        $rStmt = $conn->prepare("SELECT COUNT(DISTINCT user_id) FROM user_elections WHERE election_id = ?");
-        $rStmt->execute([$eId]);
-        $registered = (int)$rStmt->fetchColumn();
+        $registered = $db->user_elections->countDocuments(['election_id' => $eId]);
 
         // Turnout — distinct users who actually cast at least one vote
-        $vStmt = $conn->prepare("SELECT COUNT(DISTINCT user_id) FROM votes WHERE election_id = ? AND user_id IS NOT NULL");
-        $vStmt->execute([$eId]);
-        $voted = (int)$vStmt->fetchColumn();
+        $distinctVoters = $db->votes->distinct('user_id', ['election_id' => $eId, 'user_id' => ['$ne' => null]]);
+        $voted = count($distinctVoters);
 
         // Total votes cast (individual rows — one per position per user)
-        $tStmt = $conn->prepare("SELECT COUNT(*) FROM votes WHERE election_id = ?");
-        $tStmt->execute([$eId]);
-        $totalVotesCast = (int)$tStmt->fetchColumn();
+        $totalVotesCast = $db->votes->countDocuments(['election_id' => $eId]);
 
         // Positions and their results
         $posts = [];
-        $postStmt = $conn->prepare("
-            SELECT DISTINCT postname FROM election_posts WHERE election_id = ? ORDER BY postname
-        ");
-        $postStmt->execute([$eId]);
-        $postRows = $postStmt->fetchAll(PDO::FETCH_ASSOC);
+        
+        // Find distinct postnames in election_posts
+        $postRows = $db->election_posts->distinct('postname', ['election_id' => $eId]);
 
         if (empty($postRows)) {
             // Fall back to contesters
-            $postStmt2 = $conn->prepare("
-                SELECT DISTINCT postname FROM contesters
-                WHERE election_id = ? AND status = 'approved'
-                ORDER BY postname
-            ");
-            $postStmt2->execute([$eId]);
-            $postRows = $postStmt2->fetchAll(PDO::FETCH_ASSOC);
+            $postRows = $db->contesters->distinct('postname', ['election_id' => $eId, 'status' => 'approved']);
         }
 
-        foreach ($postRows as $post) {
-            $postName = $post['postname'];
+        sort($postRows); // Match ORDER BY postname
 
-            $cStmt = $conn->prepare("
-                SELECT
-                    c.id,
-                    c.name,
-                    c.votes AS stored_votes,
-                    (SELECT COUNT(*) FROM votes v
-                     WHERE v.election_id = c.election_id
-                       AND v.postname = c.postname
-                       AND v.candidate_name = c.name) AS actual_votes
-                FROM contesters c
-                WHERE c.election_id = ? AND c.postname = ? AND c.status = 'approved'
-                ORDER BY actual_votes DESC, c.name ASC
-            ");
-            $cStmt->execute([$eId, $postName]);
-            $candidatesRaw = $cStmt->fetchAll(PDO::FETCH_ASSOC);
+        foreach ($postRows as $postName) {
+            
+            // Get approved candidates for this post
+            $candidatesRaw = $db->contesters->find([
+                'election_id' => $eId, 
+                'postname' => $postName, 
+                'status' => 'approved'
+            ])->toArray();
 
             $candidates = [];
             $postTotal = 0;
+            
             foreach ($candidatesRaw as $c) {
-                $votes = (int)$c['actual_votes'];
-                $postTotal += $votes;
+                $cArr = (array)$c;
+                
+                // Count actual votes for this candidate
+                $actualVotes = $db->votes->countDocuments([
+                    'election_id' => $eId,
+                    'postname' => $postName,
+                    'candidate_name' => $cArr['name']
+                ]);
+
+                $postTotal += $actualVotes;
+                
                 $candidates[] = [
-                    'id'     => (int)$c['id'],
-                    'name'   => $c['name'],
-                    'votes'  => $votes,
-                    'stored' => (int)$c['stored_votes'],
+                    'id'     => (string)$cArr['_id'],
+                    'name'   => $cArr['name'],
+                    'votes'  => $actualVotes,
+                    'stored' => isset($cArr['votes']) ? (int)$cArr['votes'] : 0,
                 ];
             }
+
+            // Sort candidates by votes desc, then name asc
+            usort($candidates, function($a, $b) {
+                if ($a['votes'] == $b['votes']) {
+                    return strcmp($a['name'], $b['name']);
+                }
+                return $b['votes'] <=> $a['votes'];
+            });
 
             // Percentages
             foreach ($candidates as &$cand) {
@@ -111,10 +102,10 @@ try {
 
         $out[] = [
             'id'             => $eId,
-            'title'          => $election['title'],
-            'status'         => $election['status'],
-            'start_date'     => $election['start_date'],
-            'end_date'       => $election['end_date'],
+            'title'          => $electionArr['title'] ?? '',
+            'status'         => $electionArr['status'],
+            'start_date'     => $electionArr['start_date'] ?? null,
+            'end_date'       => $electionArr['end_date'] ?? null,
             'registered'     => $registered,
             'voted'          => $voted,
             'turnout_pct'    => $turnoutPct,
@@ -129,7 +120,7 @@ try {
         'elections'  => $out,
     ]);
 
-} catch (PDOException $e) {
+} catch (Exception $e) {
     error_log("Admin results API error: " . $e->getMessage());
     http_response_code(500);
     echo json_encode(['error' => 'Database error']);
