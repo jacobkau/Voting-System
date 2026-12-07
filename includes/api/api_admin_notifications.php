@@ -45,25 +45,15 @@ $out = [
 ];
 
 try {
-    // Pending voter registration requests
-    $stmt = $conn->query("
-        SELECT COUNT(*)
-        FROM election_registration_requests
-        WHERE status = 'pending'
-    ");
-    $out['pending_voter_registrations'] = (int)$stmt->fetchColumn();
+    // Pending voter registration requests (MongoDB version)
+    $out['pending_voter_registrations'] = $db->election_registration_requests->countDocuments(['status' => 'pending']);
 
-    // Pending candidate applications
-    $stmt = $conn->query("
-        SELECT COUNT(*)
-        FROM contesters
-        WHERE status = 'pending'
-    ");
-    $out['pending_candidates'] = (int)$stmt->fetchColumn();
+    // Pending candidate applications (MongoDB version)
+    $out['pending_candidates'] = $db->contesters->countDocuments(['status' => 'pending']);
 
     $out['total'] = $out['pending_voter_registrations'] + $out['pending_candidates'];
 
-} catch (PDOException $e) {
+} catch (Exception $e) { // Changed PDOException to Exception
     error_log("Notification fetch error: " . $e->getMessage());
 
     // Return valid JSON on failure so the JS doesn't choke on HTML
