@@ -1,7 +1,9 @@
 <?php
 session_start();
-include __DIR__ . '/../conn.php';
+require_once __DIR__ . '/../conn.php';
 require_once __DIR__ . '/../cloudinary.php';
+
+use MongoDB\BSON\ObjectId;
 
 header('Content-Type: application/json');
 
@@ -11,23 +13,21 @@ if (empty($_SESSION["username"])) {
     exit;
 }
 
-$electionId = isset($_GET['election_id']) ? (int)$_GET['election_id'] : 0;
-if ($electionId <= 0) {
+$electionId = isset($_GET['election_id']) ? trim($_GET['election_id']) : '';
+if (empty($electionId)) {
     http_response_code(400);
     echo json_encode(['error' => 'Invalid election_id']);
     exit;
 }
 
-function resolveCandidateImage($candidate, $conn) {
+function resolveCandidateImage($candidate, $db) {
     if (!empty($candidate['user_id'])) {
         try {
-            $stmt = $conn->prepare("SELECT profile_photo FROM users WHERE id = ?");
-            $stmt->execute([$candidate['user_id']]);
-            $userRow = $stmt->fetch(PDO::FETCH_ASSOC);
-            if ($userRow && !empty($userRow['profile_photo']) && preg_match('#^https?://#i', $userRow['profile_photo'])) {
-                return $userRow['profile_photo'];
+            $user = $db->users->findOne(['_id' => new ObjectId((string)$candidate['user_id'])]);
+            if ($user && !empty($user['profile_photo']) && preg_match('#^https?://#i', $user['profile_photo'])) {
+                return $user['profile_photo'];
             }
-        } catch (PDOException $e) { /* swallow */ }
+        } catch (Exception $e) { }
     }
 
     if (!empty($candidate['profile_photo']) && preg_match('#^https?://#i', $candidate['profile_photo'])) {
@@ -38,9 +38,7 @@ function resolveCandidateImage($candidate, $conn) {
 }
 
 try {
-    $eStmt = $conn->prepare("SELECT id, title FROM elections WHERE id = ?");
-    $eStmt->execute([$electionId]);
-    $election = $eStmt->fetch(PDO::FETCH_ASSOC);
+    $election = $db->elections->findOne(['_id' => new ObjectId($electionId)]);
 
     if (!$election) {
         http_response_code(404);
@@ -48,48 +46,35 @@ try {
         exit;
     }
 
-    $postStmt = $conn->prepare("
-        SELECT DISTINCT postname FROM election_posts
-        WHERE election_id = ? ORDER BY postname
-    ");
-    $postStmt->execute([$electionId]);
-    $posts = $postStmt->fetchAll(PDO::FETCH_ASSOC);
-
+    $posts = $db->election_posts->distinct('postname', ['election_id' => $electionId]);
+    
     if (empty($posts)) {
-        $postStmt2 = $conn->prepare("
-            SELECT DISTINCT postname FROM contesters
-            WHERE election_id = ? AND status = 'approved'
-            ORDER BY postname
-        ");
-        $postStmt2->execute([$electionId]);
-        $posts = $postStmt2->fetchAll(PDO::FETCH_ASSOC);
+        $posts = $db->contesters->distinct('postname', ['election_id' => $electionId, 'status' => 'approved']);
     }
+    
+    sort($posts);
 
     $outPosts = [];
-    foreach ($posts as $post) {
-        $postName = $post['postname'];
-
-      $cStmt = $conn->prepare("
-    SELECT id, user_id, name, votes, bio, profile_photo
-    FROM contesters
-    WHERE postname = ? AND election_id = ? AND status = 'approved'
-    ORDER BY votes DESC, name ASC
-");
-        $cStmt->execute([$postName, $electionId]);
-        $candidatesRaw = $cStmt->fetchAll(PDO::FETCH_ASSOC);
+    foreach ($posts as $postName) {
+        $cursor = $db->contesters->find(
+            ['postname' => $postName, 'election_id' => $electionId, 'status' => 'approved'],
+            ['sort' => ['votes' => -1, 'name' => 1]]
+        );
 
         $candidates = [];
         $totalVotes = 0;
-        foreach ($candidatesRaw as $c) {
-            $totalVotes += (int)$c['votes'];
-           $candidates[] = [
-    'id'     => (int)$c['id'],
-    'user_id'=> isset($c['user_id']) ? (int)$c['user_id'] : null,
-    'name'   => $c['name'],
-    'votes'  => (int)$c['votes'],
-    'bio'    => $c['bio'] ?? '',
-    'photo'  => resolveCandidateImage($c, $conn),
-];
+        foreach ($cursor as $c) {
+            $cArr = (array)$c;
+            $votes = (int)($cArr['votes'] ?? 0);
+            $totalVotes += $votes;
+            $candidates[] = [
+                'id'      => (string)$cArr['_id'],
+                'user_id' => isset($cArr['user_id']) ? (string)$cArr['user_id'] : null,
+                'name'    => $cArr['name'],
+                'votes'   => $votes,
+                'bio'     => $cArr['bio'] ?? '',
+                'photo'   => resolveCandidateImage($cArr, $db),
+            ];
         }
 
         $outPosts[] = [
@@ -102,13 +87,13 @@ try {
     echo json_encode([
         'ok'       => true,
         'election' => [
-            'id'    => (int)$election['id'],
+            'id'    => (string)$election['_id'],
             'title' => $election['title'],
         ],
         'posts' => $outPosts,
     ]);
 
-} catch (PDOException $e) {
+} catch (Exception $e) {
     error_log("Results API error: " . $e->getMessage());
     http_response_code(500);
     echo json_encode(['error' => 'Database error']);
