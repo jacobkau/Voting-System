@@ -32,8 +32,7 @@ RUN docker-php-ext-install \
     mbstring \
     xml
 
-# Install MongoDB extension via PECL
-RUN pecl install mongodb \
+RUN pecl install mongodb-1.21.0 \
     && docker-php-ext-enable mongodb
 
 # ============================================
