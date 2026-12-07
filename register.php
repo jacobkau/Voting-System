@@ -9,25 +9,7 @@ error_reporting(E_ALL);
 require_once __DIR__ . '/conn.php';
 require_once __DIR__ . '/cloudinary.php';
 
-// Function to create user_elections table if it doesn't exist
-function createUserElectionsTable($conn) {
-    try {
-        $sql = "CREATE TABLE IF NOT EXISTS user_elections (
-            id INT AUTO_INCREMENT PRIMARY KEY,
-            user_id INT NOT NULL,
-            election_id INT NOT NULL,
-            registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE KEY unique_registration (user_id, election_id)
-        )";
-        $conn->exec($sql);
-        return true;
-    } catch (PDOException $e) {
-        error_log("Error creating user_elections table: " . $e->getMessage());
-        return false;
-    }
-}
-
-createUserElectionsTable($conn);
+use MongoDB\BSON\UTCDateTime;
 
 $message = "";
 $messageType = "";
@@ -50,7 +32,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
         $passwordHash = password_hash($password, PASSWORD_DEFAULT);
         $profilePhotoUrl = null;
 
-        // Upload profile photo to Cloudinary (if provided)
         if (!empty($profilePhoto['name']) && $profilePhoto['error'] === UPLOAD_ERR_OK) {
             $allowedTypes = ['jpg', 'jpeg', 'png', 'gif', 'webp'];
             $fileExt = strtolower(pathinfo($profilePhoto['name'], PATHINFO_EXTENSION));
@@ -74,36 +55,48 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
 
         if (empty($message)) {
             try {
-                $checkUserStmt = $conn->prepare("SELECT id FROM users WHERE username = ? OR email = ?");
-                $checkUserStmt->execute([$username, $email]);
+                $checkUser = $db->users->findOne([
+                    '$or' => [
+                        ['username' => $username],
+                        ['email' => $email]
+                    ]
+                ]);
 
-                if ($checkUserStmt->rowCount() > 0) {
+                if ($checkUser) {
                     $message = "Username or Email already exists.";
                     $messageType = "error";
                 } else {
-                    $insertUserStmt = $conn->prepare("INSERT INTO users (username, name, email, password, profile_photo) VALUES (?, ?, ?, ?, ?)");
+                    $result = $db->users->insertOne([
+                        'username' => $username,
+                        'name' => $name,
+                        'email' => $email,
+                        'password' => $passwordHash,
+                        'profile_photo' => $profilePhotoUrl,
+                        'date' => new UTCDateTime()
+                    ]);
 
-                    if ($insertUserStmt->execute([$username, $name, $email, $passwordHash, $profilePhotoUrl])) {
-                        $userId = $conn->lastInsertId();
+                    $userId = (string)$result->getInsertedId();
 
-                        $insertElectionStmt = $conn->prepare("INSERT IGNORE INTO user_elections (user_id, election_id) VALUES (?, ?)");
-
-                        $registeredCount = 0;
-                        foreach ($selectedElections as $electionId) {
-                            if ($insertElectionStmt->execute([$userId, $electionId])) {
-                                $registeredCount++;
-                            }
+                    $registeredCount = 0;
+                    foreach ($selectedElections as $electionId) {
+                        try {
+                            $db->user_elections->updateOne(
+                                ['user_id' => $userId, 'election_id' => $electionId],
+                                ['$setOnInsert' => ['created_at' => new UTCDateTime()]],
+                                ['upsert' => true]
+                            );
+                            $registeredCount++;
+                        } catch (Exception $e) {
+                            error_log("Election registration error: " . $e->getMessage());
                         }
+                    }
 
-                        if ($registeredCount > 0) {
-                            $message = "Registration successful! You have been registered for " . $registeredCount . " election(s).";
-                            $messageType = "success";
-                            echo "<script>setTimeout(function(){ window.location.href = 'login.php?registered=success'; }, 2000);</script>";
-                        } else {
-                            throw new Exception("Failed to register for elections");
-                        }
+                    if ($registeredCount > 0) {
+                        $message = "Registration successful! You have been registered for " . $registeredCount . " election(s).";
+                        $messageType = "success";
+                        echo "<script>setTimeout(function(){ window.location.href = 'login.php?registered=success'; }, 2000);</script>";
                     } else {
-                        throw new Exception("Failed to insert user");
+                        throw new Exception("Failed to register for elections");
                     }
                 }
             } catch (Exception $e) {
@@ -115,28 +108,23 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
     }
 }
 
-// ────────────────────────────────────────────────────────────
-// Fetch elections open for registration (derived)
-// Active OR upcoming, per the helper — not the raw status column
-// ────────────────────────────────────────────────────────────
-$electionsStmt = $conn->prepare("
-    SELECT id, title, status, start_date, end_date, manual_status, manual_until
-    FROM elections
-    ORDER BY start_date ASC
-");
-$electionsStmt->execute();
-$allElections = $electionsStmt->fetchAll(PDO::FETCH_ASSOC);
+$electionsCursor = $db->elections->find([], ['sort' => ['start_date' => 1]]);
+$allElections = [];
+foreach ($electionsCursor as $e) {
+    $eArr = (array)$e;
+    $eArr['id'] = (string)$eArr['_id'];
+    $eArr['live_status'] = effectiveElectionStatus($eArr);
+    $allElections[] = $eArr;
+}
 
 $activeElections = array_values(array_filter($allElections, function ($e) {
-    $s = effectiveElectionStatus($e);
-    return in_array($s, ['active', 'upcoming'], true);
+    return in_array($e['live_status'], ['active', 'upcoming'], true);
 }));
 
-// Sort: active first, then upcoming, by start date
 usort($activeElections, function ($a, $b) {
     $order = ['active' => 1, 'upcoming' => 2];
-    $oa = $order[effectiveElectionStatus($a)] ?? 3;
-    $ob = $order[effectiveElectionStatus($b)] ?? 3;
+    $oa = $order[$a['live_status']] ?? 3;
+    $ob = $order[$b['live_status']] ?? 3;
     if ($oa !== $ob) return $oa - $ob;
     return strtotime($a['start_date']) - strtotime($b['start_date']);
 });
@@ -288,7 +276,6 @@ usort($activeElections, function ($a, $b) {
 
         body.dark-theme .form-input::placeholder { color: #6b7280; }
 
-        /* Autofill overrides */
         .form-input:-webkit-autofill,
         .form-input:-webkit-autofill:hover,
         .form-input:-webkit-autofill:focus {
@@ -565,7 +552,6 @@ usort($activeElections, function ($a, $b) {
             border-color: #2c7a7b;
         }
 
-        /* Responsive */
         @media (max-width: 640px) {
             .registration-header { padding: 30px 20px; }
             .registration-form   { padding: 25px 20px; }
@@ -647,7 +633,7 @@ usort($activeElections, function ($a, $b) {
                             <p style="color: #9ca3af; grid-column: 1/-1; text-align: center; padding: 12px;">No active elections available for registration.</p>
                         <?php else: ?>
                             <?php foreach ($activeElections as $election): ?>
-                                <?php $ls = effectiveElectionStatus($election); ?>
+                                <?php $ls = $election['live_status']; ?>
                                 <div class="form-check">
                                     <input type="checkbox" name="elections[]" value="<?php echo $election['id']; ?>" id="election_<?php echo $election['id']; ?>" class="form-check-input">
                                     <label class="form-check-label" for="election_<?php echo $election['id']; ?>">
@@ -692,7 +678,6 @@ usort($activeElections, function ($a, $b) {
         const passwordInput = document.getElementById('password');
         const electionsCheckboxes = document.querySelectorAll('input[name="elections[]"]');
 
-        // ---------- Theme management ----------
         function setTheme(theme) {
             const themeBtn = document.getElementById('themeToggleBtn');
             if (theme === 'light') {
@@ -723,7 +708,6 @@ usort($activeElections, function ($a, $b) {
             });
         }
 
-        // ---------- Password validation visual hint ----------
         if (passwordInput) {
             passwordInput.addEventListener('input', function() {
                 if (this.value.length > 0 && this.value.length < 6) {
@@ -734,7 +718,6 @@ usort($activeElections, function ($a, $b) {
             });
         }
 
-        // ---------- Form validation and submission ----------
         if (form && submitBtn) {
             form.addEventListener('submit', function(e) {
                 let atLeastOneSelected = false;
@@ -761,7 +744,6 @@ usort($activeElections, function ($a, $b) {
             });
         }
 
-        // ---------- File validation ----------
         const fileInput = document.getElementById('profile_photo');
         if (fileInput) {
             fileInput.addEventListener('change', function(e) {
@@ -779,7 +761,6 @@ usort($activeElections, function ($a, $b) {
             });
         }
 
-        // Reset loading state if user navigates back
         window.addEventListener('pageshow', function() {
             if (submitBtn) {
                 submitBtn.classList.remove('loading');
