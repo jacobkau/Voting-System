@@ -309,43 +309,6 @@ $hasFilters = $filterSearch || $filterType || $filterUsername || $filterDateFrom
     }
 </style>
 
-<!-- MOVE THE SCRIPT TO THE TOP AND WRAP IN DOMCONTENTLOADED -->
-<script>
-document.addEventListener('DOMContentLoaded', function() {
-    // Detail Modal Functions
-    window.openDetail = function(id, type, user, desc, date) {
-        document.getElementById('alDetailId').textContent = '#' + id;
-        document.getElementById('alDetailType').textContent = type || '—';
-        document.getElementById('alDetailUser').textContent = user || 'system';
-        document.getElementById('alDetailDate').textContent = date || '—';
-        document.getElementById('alDetailDesc').textContent = desc || '—';
-        document.getElementById('alDetailModal').classList.add('open');
-    };
-    window.closeDetail = function() { document.getElementById('alDetailModal').classList.remove('open'); };
-
-    // Cleanup Modal Functions
-    window.openCleanupModal = function() { document.getElementById('alCleanupModal').classList.add('open'); };
-    window.closeCleanupModal = function() { document.getElementById('alCleanupModal').classList.remove('open'); };
-
-    // Attach event listeners to buttons
-    const clearBtn = document.getElementById('clearLogsBtn');
-    if (clearBtn) {
-        clearBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            window.openCleanupModal();
-        });
-    }
-
-    // Close modals on Escape key
-    document.addEventListener('keydown', function(e) {
-        if (e.key === 'Escape') { 
-            window.closeDetail(); 
-            window.closeCleanupModal(); 
-        }
-    });
-});
-</script>
-
 <div class="al-wrap">
     <div class="al-header">
         <div class="al-header-left">
@@ -356,7 +319,6 @@ document.addEventListener('DOMContentLoaded', function() {
             <a class="al-btn al-btn-secondary" href="<?= htmlspecialchars(logUrl(['export' => 'csv'])) ?>">
                 <i class="fas fa-download"></i> Export CSV
             </a>
-            <!-- FIXED: Changed onclick to ID-based listener -->
             <button type="button" id="clearLogsBtn" class="al-btn al-btn-danger">
                 <i class="fas fa-broom"></i> Clear Old Logs
             </button>
@@ -617,3 +579,31 @@ document.addEventListener('DOMContentLoaded', function() {
         </div>
     </div>
 </div>
+
+<script>
+// This script runs AFTER the modals above are loaded
+window.openDetail = function(id, type, user, desc, date) {
+    document.getElementById('alDetailId').textContent = '#' + id;
+    document.getElementById('alDetailType').textContent = type || '—';
+    document.getElementById('alDetailUser').textContent = user || 'system';
+    document.getElementById('alDetailDate').textContent = date || '—';
+    document.getElementById('alDetailDesc').textContent = desc || '—';
+    document.getElementById('alDetailModal').classList.add('open');
+};
+window.closeDetail = function() { document.getElementById('alDetailModal').classList.remove('open'); };
+window.openCleanupModal = function() { document.getElementById('alCleanupModal').classList.add('open'); };
+window.closeCleanupModal = function() { document.getElementById('alCleanupModal').classList.remove('open'); };
+
+document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') { 
+        window.closeDetail(); 
+        window.closeCleanupModal(); 
+    }
+});
+
+// Attach listener to the button
+document.getElementById('clearLogsBtn')?.addEventListener('click', function(e) {
+    e.preventDefault();
+    window.openCleanupModal();
+});
+</script>
