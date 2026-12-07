@@ -1,0 +1,35 @@
+name: Migrate Aiven MySQL to MongoDB
+
+on:
+  workflow_dispatch: # Allows you to run this manually from the GitHub Actions tab
+
+jobs:
+  migrate:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+
+    - name: Setup PHP
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: '8.2'
+        extensions: mysqli, mongodb
+        coverage: none
+
+    - name: Install Composer dependencies
+      run: composer install --no-interaction --prefer-dist
+
+    - name: Write CA PEM file
+      run: echo "${{ secrets.AIVEN_CA_PEM }}" > ca.pem
+
+    - name: Run Migration Script
+      env:
+        AIVEN_DB_HOST: ${{ secrets.AIVEN_DB_HOST }}
+        AIVEN_DB_PORT: ${{ secrets.AIVEN_DB_PORT }}
+        AIVEN_DB_NAME: ${{ secrets.AIVEN_DB_NAME }}
+        AIVEN_DB_USER: ${{ secrets.AIVEN_DB_USER }}
+        AIVEN_DB_PASS: ${{ secrets.AIVEN_DB_PASS }}
+        MONGO_URI: ${{ secrets.MONGO_URI }}
+      run: php migrate.php
