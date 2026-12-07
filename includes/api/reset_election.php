@@ -18,11 +18,11 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     exit;
 }
 
-$electionId = isset($_POST['election_id']) ? (int)$_POST['election_id'] : 0;
+$electionId = isset($_POST['election_id']) ? $_POST['election_id'] : '';
 $confirmText = trim($_POST['confirm_text'] ?? '');
 $reason      = trim($_POST['reason'] ?? '');
 
-if ($electionId <= 0) {
+if (empty($electionId)) {
     echo json_encode(['success' => false, 'message' => 'Invalid election ID']);
     exit;
 }
@@ -33,10 +33,8 @@ if (strlen($reason) < 5) {
 }
 
 try {
-    // Fetch the election and verify the confirm string
-    $eStmt = $conn->prepare("SELECT id, title FROM elections WHERE id = ?");
-    $eStmt->execute([$electionId]);
-    $election = $eStmt->fetch(PDO::FETCH_ASSOC);
+    // Fetch the election
+    $election = $db->elections->findOne(['_id' => new MongoDB\BSON\ObjectId($electionId)]);
 
     if (!$election) {
         echo json_encode(['success' => false, 'message' => 'Election not found']);
@@ -48,29 +46,25 @@ try {
         exit;
     }
 
-    $conn->beginTransaction();
-
-    // Count votes before deleting (for the audit log)
-    $cStmt = $conn->prepare("SELECT COUNT(*) FROM votes WHERE election_id = ?");
-    $cStmt->execute([$electionId]);
-    $votesRemoved = (int)$cStmt->fetchColumn();
+    // Count votes before deleting
+    $votesRemoved = $db->votes->countDocuments(['election_id' => $electionId]);
 
     // Delete votes
-    $conn->prepare("DELETE FROM votes WHERE election_id = ?")->execute([$electionId]);
+    $db->votes->deleteMany(['election_id' => $electionId]);
 
     // Reset contester counters
-    $conn->prepare("UPDATE contesters SET votes = 0 WHERE election_id = ?")->execute([$electionId]);
+    $db->contesters->updateMany(
+        ['election_id' => $electionId],
+        ['$set' => ['votes' => 0]]
+    );
 
     // Audit log
-    $conn->prepare("
-        INSERT INTO event_log (username, event_type, event_description)
-        VALUES (?, 'Election Reset', ?)
-    ")->execute([
-        $_SESSION['username'] ?? 'admin',
-        "Reset election '{$election['title']}' (ID {$electionId}), removed {$votesRemoved} vote(s). Reason: {$reason}"
+    $db->event_log->insertOne([
+        'username' => $_SESSION['username'] ?? 'admin',
+        'event_type' => 'Election Reset',
+        'event_description' => "Reset election '{$election['title']}' (ID {$electionId}), removed {$votesRemoved} vote(s). Reason: {$reason}",
+        'date' => new MongoDB\BSON\UTCDateTime()
     ]);
-
-    $conn->commit();
 
     echo json_encode([
         'success'       => true,
@@ -78,8 +72,7 @@ try {
         'votes_removed' => $votesRemoved,
     ]);
 
-} catch (PDOException $e) {
-    if ($conn->inTransaction()) $conn->rollBack();
+} catch (Exception $e) {
     error_log("Election reset error: " . $e->getMessage());
     echo json_encode(['success' => false, 'message' => 'Database error occurred']);
 }
