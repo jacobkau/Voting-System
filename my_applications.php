@@ -9,6 +9,9 @@ error_reporting(E_ALL);
 require_once __DIR__ . '/conn.php';
 require_once __DIR__ . '/cloudinary.php';
 
+use MongoDB\BSON\ObjectId;
+use MongoDB\BSON\UTCDateTime;
+
 if (empty($_SESSION["username"])) {
     header("Location: login.php");
     exit();
@@ -19,75 +22,66 @@ $message = "";
 $messageType = "";
 
 try {
-    $userStmt = $conn->prepare("SELECT id FROM users WHERE username = ?");
-    $userStmt->execute([$username]);
-    $user = $userStmt->fetch(PDO::FETCH_ASSOC);
+    $user = $db->users->findOne(['username' => $username]);
 
     if (!$user) {
         throw new Exception("User not found.");
     }
 
-    $userId = $user['id'];
+    $userId = (string)$user['_id'];
 
-    // Handle Unapply Request
     if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['unapply'])) {
-        $electionId = intval($_POST['election_id']);
+        $electionId = trim($_POST['election_id']);
         $postname   = trim($_POST['postname']);
 
         try {
-            $conn->beginTransaction();
+            $db->contesters->deleteOne([
+                'user_id' => $userId,
+                'election_id' => $electionId,
+                'postname' => $postname
+            ]);
 
-            $deleteStmt = $conn->prepare("DELETE FROM contesters WHERE user_id = ? AND election_id = ? AND postname = ?");
-            $deleteStmt->execute([$userId, $electionId, $postname]);
-
-            $logStmt = $conn->prepare("INSERT INTO event_log (username, event_type, event_description) VALUES (?, 'Withdraw Application', ?)");
-            $logStmt->execute([$username, "Withdrew application for $postname in election ID: $electionId"]);
-
-            $conn->commit();
+            $db->event_log->insertOne([
+                'username' => $username,
+                'event_type' => 'Withdraw Application',
+                'event_description' => "Withdrew application for $postname in election ID: $electionId",
+                'date' => new UTCDateTime()
+            ]);
 
             $message = "Your application for '" . htmlspecialchars($postname) . "' has been withdrawn successfully.";
             $messageType = "success";
 
-        } catch (PDOException $e) {
-            $conn->rollBack();
+        } catch (Exception $e) {
             error_log("Unapply error: " . $e->getMessage());
             $message = "Error withdrawing application. Please try again.";
             $messageType = "error";
         }
     }
 
-    // ────────────────────────────────────────────────────────────
-    // Fetch User's Registered Elections WITH date/override columns
-    // so we can derive the correct status
-    // ────────────────────────────────────────────────────────────
-    $registeredStmt = $conn->prepare("
-        SELECT ue.election_id,
-               e.title AS election_title,
-               e.status,
-               e.start_date,
-               e.end_date,
-               e.manual_status,
-               e.manual_until
-        FROM user_elections ue
-        JOIN elections e ON ue.election_id = e.id
-        WHERE ue.user_id = ?
-        ORDER BY e.start_date DESC
-    ");
-    $registeredStmt->execute([$userId]);
-    $registeredElections = $registeredStmt->fetchAll(PDO::FETCH_ASSOC);
+    $registeredElections = [];
+    $ueCursor = $db->user_elections->find(['user_id' => $userId]);
+    foreach ($ueCursor as $ue) {
+        $e = $db->elections->findOne(['_id' => new ObjectId((string)$ue['election_id'])]);
+        if ($e) {
+            $eArr = (array)$e;
+            $eArr['election_id'] = (string)$eArr['_id'];
+            $eArr['election_title'] = $eArr['title'];
+            $eArr['live_status'] = effectiveElectionStatus($eArr);
+            $registeredElections[] = $eArr;
+        }
+    }
 
-    // Fetch User's Contester Applications
-    $applicationsStmt = $conn->prepare("SELECT id, election_id, postname FROM contesters WHERE user_id = ?");
-    $applicationsStmt->execute([$userId]);
-    $applications = $applicationsStmt->fetchAll(PDO::FETCH_ASSOC);
+    $applications = [];
+    $appCursor = $db->contesters->find(['user_id' => $userId]);
+    foreach ($appCursor as $app) {
+        $appArr = (array)$app;
+        $appArr['id'] = (string)$appArr['_id'];
+        $applications[] = $appArr;
+    }
 
-    // Merge Applications into Registered Elections
     $mergedElections = [];
     foreach ($registeredElections as $election) {
         $electionId = $election['election_id'];
-
-        // Derive status once per election
-        $election['live_status'] = effectiveElectionStatus($election);
 
         if (!isset($mergedElections[$electionId])) {
             $mergedElections[$electionId] = $election;
@@ -96,34 +90,33 @@ try {
     }
 
     foreach ($applications as $application) {
-        $electionId = $application['election_id'];
+        $electionId = (string)$application['election_id'];
         if (isset($mergedElections[$electionId])) {
             $mergedElections[$electionId]['contested_posts'][] = [
                 'postname' => $application['postname'],
                 'id'       => $application['id'],
             ];
         } else {
-            $electionInfo = $conn->prepare("
-                SELECT title, status, start_date, end_date, manual_status, manual_until
-                FROM elections
-                WHERE id = ?
-            ");
-            $electionInfo->execute([$electionId]);
-            $electionData = $electionInfo->fetch(PDO::FETCH_ASSOC);
-
-            if ($electionData) {
-                $electionData['live_status'] = effectiveElectionStatus($electionData);
+            $e = $db->elections->findOne(['_id' => new ObjectId($electionId)]);
+            
+            if ($e) {
+                $eArr = (array)$e;
+                $eArr['election_id'] = $electionId;
+                $eArr['election_title'] = $eArr['title'];
+                $eArr['live_status'] = effectiveElectionStatus($eArr);
+            } else {
+                $eArr = [
+                    'election_id' => $electionId,
+                    'election_title' => 'Unknown Election',
+                    'live_status' => 'upcoming'
+                ];
             }
 
             if (!isset($mergedElections[$electionId])) {
-                $mergedElections[$electionId] = [
-                    'election_id'     => $electionId,
-                    'election_title'  => $electionData['title'] ?? 'Unknown Election',
-                    'status'          => $electionData['status'] ?? 'unknown',
-                    'live_status'     => $electionData['live_status'] ?? 'upcoming',
-                    'contested_posts' => [],
-                ];
+                $mergedElections[$electionId] = $eArr;
+                $mergedElections[$electionId]['contested_posts'] = [];
             }
+            
             $mergedElections[$electionId]['contested_posts'][] = [
                 'postname' => $application['postname'],
                 'id'       => $application['id'],
