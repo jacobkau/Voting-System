@@ -9,6 +9,9 @@ error_reporting(E_ALL);
 require_once __DIR__ . '/conn.php';
 require_once __DIR__ . '/cloudinary.php';
 
+use MongoDB\BSON\UTCDateTime;
+use MongoDB\BSON\ObjectId;
+
 if (empty($_SESSION["username"])) {
     header("Location: login.php");
     exit();
@@ -18,35 +21,31 @@ $message = "";
 $messageType = "";
 $username = $_SESSION["username"];
 
-// Get user ID
-$userStmt = $conn->prepare("SELECT id FROM users WHERE username = ?");
-$userStmt->execute([$username]);
-$user = $userStmt->fetch(PDO::FETCH_ASSOC);
-$userId = $user ? (int)$user['id'] : null;
+$user = $db->users->findOne(['username' => $username]);
+$userId = $user ? (string)$user['_id'] : null;
 
-// ─────────────────────────────────────────────────────────────
-// Fetch elections open for candidacy applications (derived)
-// Fetch all, filter in PHP with the helper.
-// ─────────────────────────────────────────────────────────────
-$electionsStmt = $conn->prepare("
-    SELECT id, title, status, start_date, end_date, manual_status, manual_until
-    FROM elections
-    ORDER BY start_date DESC
-");
-$electionsStmt->execute();
-$allElections = $electionsStmt->fetchAll(PDO::FETCH_ASSOC);
+try {
+    $electionsCursor = $db->elections->find([], ['sort' => ['start_date' => -1]]);
+    $allElections = [];
+    foreach ($electionsCursor as $e) {
+        $eArr = (array)$e;
+        $eArr['id'] = (string)$eArr['_id'];
+        $eArr['live_status'] = effectiveElectionStatus($eArr);
+        $allElections[] = $eArr;
+    }
+    $elections = array_values(array_filter($allElections, function ($e) {
+        return $e['live_status'] === 'active';
+    }));
+} catch (Exception $e) {
+    $elections = [];
+}
 
-$elections = array_values(array_filter($allElections, function ($e) {
-    return effectiveElectionStatus($e) === 'active';
-}));
-
-// Handle form submission
 if ($_SERVER["REQUEST_METHOD"] == "POST") {
-    $electionId = isset($_POST['election_id']) ? intval($_POST['election_id']) : null;
+    $electionId = isset($_POST['election_id']) ? trim($_POST['election_id']) : null;
     $postName = isset($_POST['postname']) ? trim($_POST['postname']) : null;
     $bio = isset($_POST['bio']) ? trim($_POST['bio']) : "";
 
-    if ($electionId === null || $postName === null) {
+    if (empty($electionId) || empty($postName)) {
         $message = "Please select an election and a position.";
         $messageType = "error";
     } elseif (empty($_FILES['profile_photo']['name'])) {
@@ -63,75 +62,74 @@ if ($_SERVER["REQUEST_METHOD"] == "POST") {
             $message = "File is too large. Maximum size is 2MB.";
             $messageType = "error";
         } else {
-            // Re-verify election is still active (derived)
-            $recheck = $conn->prepare("
-                SELECT id, status, start_date, end_date, manual_status, manual_until
-                FROM elections
-                WHERE id = ?
-            ");
-            $recheck->execute([$electionId]);
-            $targetElection = $recheck->fetch(PDO::FETCH_ASSOC);
-            $targetStatus = $targetElection ? effectiveElectionStatus($targetElection) : null;
+            try {
+                $targetElection = $db->elections->findOne(['_id' => new ObjectId($electionId)]);
+                $targetStatus = $targetElection ? effectiveElectionStatus((array)$targetElection) : null;
 
-            if ($targetStatus !== 'active') {
-                $message = "That election is no longer accepting candidacy applications.";
-                $messageType = "error";
-            } else {
-                // Check existing application for this election
-                $checkExistingStmt = $conn->prepare("SELECT postname FROM contesters WHERE election_id = ? AND user_id = ?");
-                $checkExistingStmt->execute([$electionId, $userId]);
-                $existingApplication = $checkExistingStmt->fetch(PDO::FETCH_ASSOC);
-
-                if ($existingApplication) {
-                    $message = "You have already applied for the position of '" . htmlspecialchars($existingApplication['postname']) . "' in this election. You cannot apply for multiple positions in the same election.";
+                if ($targetStatus !== 'active') {
+                    $message = "That election is no longer accepting candidacy applications.";
                     $messageType = "error";
                 } else {
-                    // Check for same post
-                    $checkStmt = $conn->prepare("SELECT 1 FROM contesters WHERE election_id = ? AND postname = ? AND user_id = ?");
-                    $checkStmt->execute([$electionId, $postName, $userId]);
+                    $existingApplication = $db->contesters->findOne(['election_id' => $electionId, 'user_id' => $userId]);
 
-                    if ($checkStmt->rowCount() > 0) {
-                        $message = "You have already applied for this position in this election.";
+                    if ($existingApplication) {
+                        $message = "You have already applied for the position of '" . htmlspecialchars($existingApplication['postname']) . "' in this election. You cannot apply for multiple positions in the same election.";
                         $messageType = "error";
                     } else {
-                        // Upload to Cloudinary
-                        $profilePhotoUrl = uploadToCloudinary($_FILES['profile_photo']['tmp_name'], 'candidates');
+                        $check = $db->contesters->countDocuments(['election_id' => $electionId, 'postname' => $postName, 'user_id' => $userId]);
 
-                        if (!$profilePhotoUrl) {
-                            $message = "Failed to upload profile photo. Please try again.";
+                        if ($check > 0) {
+                            $message = "You have already applied for this position in this election.";
                             $messageType = "error";
                         } else {
-                            $insertStmt = $conn->prepare("INSERT INTO contesters (election_id, postname, user_id, name, bio, profile_photo, votes) VALUES (?, ?, ?, ?, ?, ?, 0)");
+                            $profilePhotoUrl = uploadToCloudinary($_FILES['profile_photo']['tmp_name'], 'candidates');
 
-                            if ($insertStmt->execute([$electionId, $postName, $userId, $username, $bio, $profilePhotoUrl])) {
+                            if (!$profilePhotoUrl) {
+                                $message = "Failed to upload profile photo. Please try again.";
+                                $messageType = "error";
+                            } else {
+                                $db->contesters->insertOne([
+                                    'election_id' => $electionId,
+                                    'postname' => $postName,
+                                    'user_id' => $userId,
+                                    'name' => $username,
+                                    'bio' => $bio,
+                                    'profile_photo' => $profilePhotoUrl,
+                                    'votes' => 0,
+                                    'status' => 'pending',
+                                    'date' => new UTCDateTime()
+                                ]);
+                                
                                 $message = "Application submitted successfully. You are now a candidate for " . htmlspecialchars($postName) . ".";
                                 $messageType = "success";
                                 $_POST = array();
-                            } else {
-                                $message = "Error submitting application. Please try again.";
-                                $messageType = "error";
                             }
                         }
                     }
                 }
+            } catch (Exception $e) {
+                error_log("Application error: " . $e->getMessage());
+                $message = "Error submitting application. Please try again.";
+                $messageType = "error";
             }
         }
     }
 }
 
-// Get selected election ID for displaying posts
 $selectedElectionId = isset($_POST['election_id'])
-    ? intval($_POST['election_id'])
-    : (isset($_GET['election_id']) ? intval($_GET['election_id']) : null);
+    ? trim($_POST['election_id'])
+    : (isset($_GET['election_id']) ? trim($_GET['election_id']) : null);
 
 $availablePosts = [];
 
 if ($selectedElectionId) {
     try {
-        $postStmt = $conn->prepare("SELECT DISTINCT postname FROM election_posts WHERE election_id = ? ORDER BY postname");
-        $postStmt->execute([$selectedElectionId]);
-        $availablePosts = $postStmt->fetchAll(PDO::FETCH_ASSOC);
-    } catch (PDOException $e) {
+        $posts = $db->election_posts->distinct('postname', ['election_id' => $selectedElectionId]);
+        sort($posts);
+        foreach ($posts as $p) {
+            $availablePosts[] = ['postname' => $p];
+        }
+    } catch (Exception $e) {
         error_log("Error fetching posts: " . $e->getMessage());
     }
 }
